@@ -568,6 +568,11 @@ void WebviewHandler::createBrowser(std::string url, bool isPrivate, std::functio
 	}
 #endif
     CefBrowserSettings browser_settings ;
+    // Opaque white behind pages that set no background, as in Chrome. Must be
+    // set here: for an off-screen browser CEF reads this value first and takes
+    // 0 (its default) as "transparent", so CefSettings.background_color is
+    // never consulted. Transparent pages showed black on the device.
+    browser_settings.background_color = CefColorSetARGB(255, 255, 255, 255);
     // Capped at 60 by CEF; ignored entirely when external begin frame drives the
     // frames (GPU path below). Kept for the software fallback path.
     browser_settings.windowless_frame_rate = 60;

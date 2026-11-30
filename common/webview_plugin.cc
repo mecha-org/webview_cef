@@ -1046,6 +1046,10 @@ namespace webview_cef {
 		CefSettings cefs;
 		cefs.windowless_rendering_enabled = true;
 		cefs.no_sandbox = true;
+		// Opaque white default for browsers created without their own colour
+		// (e.g. DevTools). Our webviews set it per browser in
+		// WebviewHandler::createBrowser, which is the one CEF actually reads.
+		cefs.background_color = CefColorSetARGB(255, 255, 255, 255);
 		std::string cachePath = std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/mechanix_browser/cef_cache"; 
 		std::filesystem::create_directories(cachePath); 
 		CefString(&cefs.root_cache_path).FromString(cachePath);
