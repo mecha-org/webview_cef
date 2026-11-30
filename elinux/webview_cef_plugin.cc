@@ -18,7 +18,9 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <iostream>
 #include <unordered_map>
+#include <vector>
 
 #include <webview_plugin.h>
 #include "webview_cef_texture.h"
@@ -30,6 +32,47 @@ std::unordered_map<int64_t, std::shared_ptr<webview_cef::WebviewPlugin>> webview
 static bool SubsurfaceRequested() {
   const char* value = std::getenv("WEBVIEW_CEF_SUBSURFACE");
   return value && std::strcmp(value, "1") == 0;
+}
+
+// A/B: WEBVIEW_CEF_PACED=1 with the subsurface. CEF then renders only when
+// asked (external begin frame); this thread asks at most 60 times a second,
+// and only once the previous webview frame has reached the compositor, so
+// CEF never queues GPU work the screen can't take, nor reuses a buffer that
+// is still on screen.
+static bool PacingRequested() {
+  const char* value = std::getenv("WEBVIEW_CEF_PACED");
+  return SubsurfaceRequested() && value && *value && *value != '0';
+}
+
+static std::mutex g_pluginsMutex;  // guards webviewPlugins for the pacer
+static std::thread g_pacer;
+static std::atomic<bool> g_pacerRunning{false};
+
+static void PacerLoop() {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kMinInterval = std::chrono::microseconds(16600);
+  auto last = Clock::now() - kMinInterval;
+  while (g_pacerRunning) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    if (Clock::now() - last < kMinInterval ||
+        !webview_cef::WebviewSubsurface::ReadyForBeginFrame()) {
+      continue;
+    }
+    last = Clock::now();
+    webview_cef::WebviewSubsurface::NoteBeginFrameSent();
+    std::vector<std::shared_ptr<webview_cef::WebviewPlugin>> plugins;
+    {
+      std::lock_guard<std::mutex> lock(g_pluginsMutex);
+      for (auto& kv : webviewPlugins) {
+        plugins.push_back(kv.second);
+      }
+    }
+    for (auto& p : plugins) {
+      if (p) {
+        p->tickBeginFrame();
+      }
+    }
+  }
 }
 
 class WebviewTextureRenderer : public webview_cef::WebviewTexture {
@@ -308,16 +351,31 @@ class WebviewCefPlugin : public flutter::Plugin {
   }
 
   ~WebviewCefPlugin() override {
-    webviewPlugins.erase(window_id_);
+    bool last;
+    {
+      std::lock_guard<std::mutex> lock(g_pluginsMutex);
+      webviewPlugins.erase(window_id_);
+      last = webviewPlugins.empty();
+    }
     plugin_ = nullptr;
-    if (webviewPlugins.empty()) {
+    if (last) {
+      if (g_pacerRunning.exchange(false) && g_pacer.joinable()) {
+        g_pacer.join();
+      }
       webview_cef::stopCEF();
     }
   }
 
   void SetWindowId(int64_t id) {
     window_id_ = id;
-    webviewPlugins.emplace(id, plugin_);
+    {
+      std::lock_guard<std::mutex> lock(g_pluginsMutex);
+      webviewPlugins.emplace(id, plugin_);
+    }
+    if (PacingRequested() && !g_pacerRunning.exchange(true)) {
+      std::cerr << "[FPSDBG] pacer on" << std::endl;
+      g_pacer = std::thread(PacerLoop);
+    }
   }
 
  private:

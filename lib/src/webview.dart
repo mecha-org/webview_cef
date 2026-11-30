@@ -684,6 +684,22 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
         debugPrint('[FPSDBG] flutter frames     '
             '${(build.length * 1000 / elapsed).toStringAsFixed(1)}/s '
             'build avg/max ${stat(build)} raster avg/max ${stat(raster)}');
+        // Which animations keep Flutter drawing: the number of running
+        // tickers, and the mounted widgets that can own one.
+        final owners = <String, int>{};
+        void visit(Element e) {
+          final w = e.widget;
+          final name = w.runtimeType.toString();
+          if ((e is StatefulElement && e.state is TickerProvider) ||
+              (w is ProgressIndicator && w.value == null)) {
+            owners[name] = (owners[name] ?? 0) + 1;
+          }
+          e.visitChildren(visit);
+        }
+
+        WidgetsBinding.instance.rootElement?.visitChildren(visit);
+        debugPrint('[FPSDBG] flutter tickers running '
+            '${SchedulerBinding.instance.transientCallbackCount} owners $owners');
       }
       windowStart = now;
       build.clear();

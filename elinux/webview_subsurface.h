@@ -40,6 +40,13 @@ class WebviewSubsurface {
 
   ~WebviewSubsurface();
 
+  // Frame pacing (A/B: WEBVIEW_CEF_PACED=1). True when no visible webview
+  // frame is waiting on the compositor and CEF has delivered the frame it was
+  // last asked for (or gave up after a short wait: no damage, no paint), so
+  // CEF may be asked for the next one.
+  static bool ReadyForBeginFrame();
+  static void NoteBeginFrameSent();
+
   // Places the webview in the parent surface's coordinates (Flutter logical
   // pixels). A hidden subsurface keeps no buffer attached.
   void SetRect(int32_t x, int32_t y, int32_t width, int32_t height,
@@ -53,6 +60,12 @@ class WebviewSubsurface {
                const CefRenderHandler::RectList& dirty_rects,
                int32_t width,
                int32_t height);
+  // The original Present; Present may hold each frame back by one first
+  // (A/B: WEBVIEW_CEF_LAG_ONE_FRAME=1).
+  void PresentNow(const CefAcceleratedPaintInfo& info,
+                  const CefRenderHandler::RectList& dirty_rects,
+                  int32_t width,
+                  int32_t height);
 
   // Shows the popup at |rect| (webview logical pixels) or hides it.
   void SetPopup(bool visible, const CefRect& rect);
@@ -78,6 +91,21 @@ class WebviewSubsurface {
     // The compositor holds nothing for a surface that was hidden, so its next
     // frame is damaged whole rather than with CEF's incremental dirty rects.
     bool needs_full_damage = true;
+    // A/B (WEBVIEW_CEF_REUSE_BUFFERS=1): one wl_buffer per CEF DMA-BUF,
+    // reused while CEF cycles through its pool, so the compositor imports
+    // each buffer once instead of every frame.
+    struct CachedBuffer {
+      uint64_t dev = 0;
+      uint64_t ino = 0;
+      uint32_t offset = 0;
+      uint32_t stride = 0;
+      uint64_t modifier = 0;
+      int32_t width = 0;
+      int32_t height = 0;
+      uint32_t format = 0;
+      wl_buffer* buffer = nullptr;
+    };
+    std::vector<CachedBuffer> cache;
   };
 
   // A CEF frame waiting for the compositor's frame callback. Holds its own
@@ -147,6 +175,11 @@ class WebviewSubsurface {
   int64_t frame_requested_ms_ = 0;
   PendingFrame pending_;
   bool has_pending_ = false;
+  // A/B: the frame held back by one (owns lag_fd_, a dup of CEF's fd).
+  CefAcceleratedPaintInfo lag_info_;
+  int lag_fd_ = -1;
+  int32_t lag_width_ = 0;
+  int32_t lag_height_ = 0;
 
   int32_t x_ = 0;
   int32_t y_ = 0;

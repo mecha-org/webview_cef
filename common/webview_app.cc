@@ -17,6 +17,15 @@
 
 namespace {
 
+// FPSDBG A/B switches: true when the variable is set and not "0".
+bool EnvOn(const char* name) {
+    const char* v = std::getenv(name);
+    const bool on = v && *v && *v != '0';
+    if (on)
+        std::cerr << "[FPSDBG] " << name << " on" << std::endl;
+    return on;
+}
+
 // When using the Views framework this object provides the delegate
 // implementation for the CefWindow that hosts the Views-based browser.
 class SimpleWindowDelegate : public CefWindowDelegate {
@@ -116,6 +125,14 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
 		}
 #endif
 
+        // Profiling: remote DevTools, opt in with WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222.
+        // Listens on localhost only; reach it with `ssh -L 9222:localhost:9222`.
+        if (const char* port = std::getenv("WEBVIEW_CEF_REMOTE_DEBUG_PORT"); port && *port)
+        {
+            command_line->AppendSwitchWithValue("remote-debugging-port", port);
+            command_line->AppendSwitchWithValue("remote-allow-origins", "*");
+        }
+
         // General Switches
         command_line->AppendSwitchWithValue("user-agent-product", "mechanix-browser/133");
         command_line->AppendSwitchWithValue("lang", "en-US");
@@ -128,12 +145,22 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
         command_line->AppendSwitchWithValue("use-angle", "gles-egl");
         // command_line->AppendSwitchWithValue("use-gl", "egl");
         command_line->AppendSwitchWithValue("touch-events", "enabled");
-        command_line->AppendSwitch("enable-zero-copy");
+        // A/B: WEBVIEW_CEF_NO_ZERO_COPY=1 rasters tiles into ordinary
+        // (GPU-tiled) textures instead of LINEAR shared buffers.
+        if (!EnvOn("WEBVIEW_CEF_NO_ZERO_COPY"))
+            command_line->AppendSwitch("enable-zero-copy");
 
         // Performance & Optimization
 //         command_line->AppendSwitch("enable-low-end-device-mode");
-        command_line->AppendSwitch("enable-gpu-rasterization");
-        command_line->AppendSwitch("enable-native-gpu-memory-buffers");
+        // A/B: WEBVIEW_CEF_CPU_RASTER=1 rasterizes tiles on the CPU, leaving
+        // the GPU only compositing and the copy.
+        if (EnvOn("WEBVIEW_CEF_CPU_RASTER"))
+            command_line->AppendSwitch("disable-gpu-rasterization");
+        else
+            command_line->AppendSwitch("enable-gpu-rasterization");
+        // A/B: WEBVIEW_CEF_NO_NATIVE_GMB=1 (may break OnAcceleratedPaint).
+        if (!EnvOn("WEBVIEW_CEF_NO_NATIVE_GMB"))
+            command_line->AppendSwitch("enable-native-gpu-memory-buffers");
         command_line->AppendSwitch("disable-sync");
         command_line->AppendSwitch("disable-translate");
         command_line->AppendSwitch("disable-extensions");
