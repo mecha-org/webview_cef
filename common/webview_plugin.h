@@ -88,6 +88,10 @@ namespace webview_cef {
     void doMessageLoopWork();
     void SwapBufferFromBgraToRgba(void* _dest, const void* _src, int width, int height);
     void stopCEF();
+    // Linux: drive CEF with external begin frames (the platform layer then
+    // calls WebviewPlugin::tickBeginFrame for every frame). Set once, before
+    // the first browser is created.
+    void setExternalBeginFrame(bool enabled);
 }
 
 #endif //WEBVIEW_PLUGIN_H

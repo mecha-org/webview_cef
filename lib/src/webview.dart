@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart'; // FPSDBG
 import 'package:flutter/services.dart';
 
 import 'webview_events_listener.dart';
@@ -60,8 +59,9 @@ class WebViewController extends ValueNotifier<bool> {
   late int _textureId;
   int get textureId => _textureId;
 
-  // Frames go to a native Wayland subsurface below Flutter (eLinux with
-  // WEBVIEW_CEF_SUBSURFACE=1); the widget then paints a hole, not a Texture.
+  // Frames go to a native Wayland subsurface below Flutter (eLinux on Wayland,
+  // unless WEBVIEW_CEF_SUBSURFACE=0); the widget then paints a hole, not a
+  // Texture.
   bool _subsurface = false;
   late final SubsurfaceHoleGroup _holeGroup =
       SubsurfaceHoleGroup(_setSubsurfaceRect);
@@ -658,59 +658,9 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
     _resetEditingState();
   }
 
-  // FPSDBG: temporary Flutter frame-rate log, remove before commit.
-  static bool _fpsDbgStarted = false;
-  static void _startFpsDbg() {
-    if (_fpsDbgStarted) return;
-    _fpsDbgStarted = true;
-    var windowStart = DateTime.now();
-    final build = <int>[];
-    final raster = <int>[];
-    SchedulerBinding.instance.addTimingsCallback((timings) {
-      for (final t in timings) {
-        build.add(t.buildDuration.inMicroseconds);
-        raster.add(t.rasterDuration.inMicroseconds);
-      }
-      final now = DateTime.now();
-      final elapsed = now.difference(windowStart).inMilliseconds;
-      if (elapsed < 1000) return;
-      String stat(List<int> v) {
-        final avg = v.reduce((a, b) => a + b) / v.length / 1000;
-        final max = v.reduce((a, b) => a > b ? a : b) / 1000;
-        return '${avg.toStringAsFixed(1)}/${max.toStringAsFixed(1)}ms';
-      }
-
-      if (elapsed < 2500 && build.isNotEmpty) {
-        debugPrint('[FPSDBG] flutter frames     '
-            '${(build.length * 1000 / elapsed).toStringAsFixed(1)}/s '
-            'build avg/max ${stat(build)} raster avg/max ${stat(raster)}');
-        // Which animations keep Flutter drawing: the number of running
-        // tickers, and the mounted widgets that can own one.
-        final owners = <String, int>{};
-        void visit(Element e) {
-          final w = e.widget;
-          final name = w.runtimeType.toString();
-          if ((e is StatefulElement && e.state is TickerProvider) ||
-              (w is ProgressIndicator && w.value == null)) {
-            owners[name] = (owners[name] ?? 0) + 1;
-          }
-          e.visitChildren(visit);
-        }
-
-        WidgetsBinding.instance.rootElement?.visitChildren(visit);
-        debugPrint('[FPSDBG] flutter tickers running '
-            '${SchedulerBinding.instance.transientCallbackCount} owners $owners');
-      }
-      windowStart = now;
-      build.clear();
-      raster.clear();
-    });
-  }
-
   @override
   void initState() {
     super.initState();
-    _startFpsDbg(); // FPSDBG
     _controller._onFocusedNodeChangeMessage = (editable, inputHint) {
       _composingText = '';
       currentTextEditingValue = const TextEditingValue();

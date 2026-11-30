@@ -17,15 +17,6 @@
 
 namespace {
 
-// FPSDBG A/B switches: true when the variable is set and not "0".
-bool EnvOn(const char* name) {
-    const char* v = std::getenv(name);
-    const bool on = v && *v && *v != '0';
-    if (on)
-        std::cerr << "[FPSDBG] " << name << " on" << std::endl;
-    return on;
-}
-
 // When using the Views framework this object provides the delegate
 // implementation for the CefWindow that hosts the Views-based browser.
 class SimpleWindowDelegate : public CefWindowDelegate {
@@ -145,22 +136,17 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
         command_line->AppendSwitchWithValue("use-angle", "gles-egl");
         // command_line->AppendSwitchWithValue("use-gl", "egl");
         command_line->AppendSwitchWithValue("touch-events", "enabled");
-        // A/B: WEBVIEW_CEF_NO_ZERO_COPY=1 rasters tiles into ordinary
-        // (GPU-tiled) textures instead of LINEAR shared buffers.
-        if (!EnvOn("WEBVIEW_CEF_NO_ZERO_COPY"))
-            command_line->AppendSwitch("enable-zero-copy");
+#if !defined(OS_LINUX)
+        // Not on Linux: zero-copy rasters page tiles into LINEAR shared
+        // buffers, which etnaviv (i.MX8MP) composites more slowly than its
+        // own GPU-tiled textures.
+        command_line->AppendSwitch("enable-zero-copy");
+#endif
 
         // Performance & Optimization
 //         command_line->AppendSwitch("enable-low-end-device-mode");
-        // A/B: WEBVIEW_CEF_CPU_RASTER=1 rasterizes tiles on the CPU, leaving
-        // the GPU only compositing and the copy.
-        if (EnvOn("WEBVIEW_CEF_CPU_RASTER"))
-            command_line->AppendSwitch("disable-gpu-rasterization");
-        else
-            command_line->AppendSwitch("enable-gpu-rasterization");
-        // A/B: WEBVIEW_CEF_NO_NATIVE_GMB=1 (may break OnAcceleratedPaint).
-        if (!EnvOn("WEBVIEW_CEF_NO_NATIVE_GMB"))
-            command_line->AppendSwitch("enable-native-gpu-memory-buffers");
+        command_line->AppendSwitch("enable-gpu-rasterization");
+        command_line->AppendSwitch("enable-native-gpu-memory-buffers");
         command_line->AppendSwitch("disable-sync");
         command_line->AppendSwitch("disable-translate");
         command_line->AppendSwitch("disable-extensions");

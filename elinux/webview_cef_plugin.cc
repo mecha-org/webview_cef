@@ -28,21 +28,20 @@
 
 std::unordered_map<int64_t, std::shared_ptr<webview_cef::WebviewPlugin>> webviewPlugins;
 
-// Opt-in while the subsurface path is a prototype.
-static bool SubsurfaceRequested() {
+// Webviews are presented on Wayland subsurfaces when the Flutter view
+// supports it; WEBVIEW_CEF_SUBSURFACE=0 forces the Flutter texture path.
+static bool SubsurfaceAllowed() {
   const char* value = std::getenv("WEBVIEW_CEF_SUBSURFACE");
-  return value && std::strcmp(value, "1") == 0;
+  return !(value && std::strcmp(value, "0") == 0);
 }
 
-// A/B: WEBVIEW_CEF_PACED=1 with the subsurface. CEF then renders only when
-// asked (external begin frame); this thread asks at most 60 times a second,
-// and only once the previous webview frame has reached the compositor, so
-// CEF never queues GPU work the screen can't take, nor reuses a buffer that
-// is still on screen.
-static bool PacingRequested() {
-  const char* value = std::getenv("WEBVIEW_CEF_PACED");
-  return SubsurfaceRequested() && value && *value && *value != '0';
-}
+// Decided once, by the first plugin instance, before any browser exists:
+// with subsurfaces, CEF renders only when asked (external begin frames) and
+// the pacer below asks at most 60 times a second, and only once the previous
+// webview frame has reached the compositor. A browser whose subsurface could
+// not be created still gets begin frames from the pacer, through the texture
+// path, so it never stalls.
+static bool g_subsurfaces = false;
 
 static std::mutex g_pluginsMutex;  // guards webviewPlugins for the pacer
 static std::thread g_pacer;
@@ -85,7 +84,7 @@ class WebviewTextureRenderer : public webview_cef::WebviewTexture {
         registrar_->RegisterTexture(texture_->texture_variant.get());
     textureId = texture_->textureId;
 #ifdef WEBVIEW_CEF_GPU_TEXTURE
-    if (view && SubsurfaceRequested()) {
+    if (view && g_subsurfaces) {
       subsurface_ = webview_cef::WebviewSubsurface::Create(view);
     }
 #endif
@@ -372,10 +371,18 @@ class WebviewCefPlugin : public flutter::Plugin {
       std::lock_guard<std::mutex> lock(g_pluginsMutex);
       webviewPlugins.emplace(id, plugin_);
     }
-    if (PacingRequested() && !g_pacerRunning.exchange(true)) {
-      std::cerr << "[FPSDBG] pacer on" << std::endl;
+#ifdef WEBVIEW_CEF_GPU_TEXTURE
+    static const bool decided = [this] {
+      g_subsurfaces = SubsurfaceAllowed() &&
+                      webview_cef::WebviewSubsurface::Supported(view_);
+      webview_cef::setExternalBeginFrame(g_subsurfaces);
+      return true;
+    }();
+    (void)decided;
+    if (g_subsurfaces && !g_pacerRunning.exchange(true)) {
       g_pacer = std::thread(PacerLoop);
     }
+#endif
   }
 
  private:

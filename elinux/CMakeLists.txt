@@ -58,7 +58,8 @@ if(WEBVIEW_CEF_GPU_TEXTURE)
   target_compile_definitions(${PLUGIN_NAME} PRIVATE WEBVIEW_CEF_GPU_TEXTURE)
 endif()
 
-# Wayland subsurface presentation (WEBVIEW_CEF_SUBSURFACE=1 at runtime).
+# Wayland subsurface presentation (default on Wayland; WEBVIEW_CEF_SUBSURFACE=0
+# at runtime forces the Flutter texture path).
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
@@ -66,8 +67,7 @@ pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 find_program(WAYLAND_SCANNER NAMES wayland-scanner REQUIRED)
 set(PROTOCOL_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/protocols")
 file(MAKE_DIRECTORY "${PROTOCOL_OUT_DIR}")
-# presentation-time: FPSDBG only (frames actually shown), remove with it.
-foreach(protocol linux-dmabuf/linux-dmabuf-v1 viewporter/viewporter presentation-time/presentation-time)
+foreach(protocol linux-dmabuf/linux-dmabuf-v1 viewporter/viewporter)
   get_filename_component(protocol_name ${protocol} NAME)
   set(protocol_xml "${WAYLAND_PROTOCOLS_DIR}/stable/${protocol}.xml")
   set(protocol_header "${PROTOCOL_OUT_DIR}/${protocol_name}-client-protocol.h")

@@ -46,6 +46,10 @@ struct browser_info{
     CefRect popup_rect;
 };
 
+namespace webview_cef {
+bool externalBeginFrameEnabled();
+}  // namespace webview_cef
+
 class WebviewHandler : public CefClient,
 public CefDisplayHandler,
 public CefLifeSpanHandler,

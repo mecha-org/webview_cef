@@ -1,11 +1,9 @@
 #include "webview_subsurface.h"
 
-#include "../common/fps_debug.h"  // FPSDBG
-
 #include <drm_fourcc.h>
 #include <wayland-client.h>
 
-#include <sys/stat.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -21,7 +19,6 @@
 
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
-#include "presentation-time-client-protocol.h"  // FPSDBG
 
 namespace webview_cef {
 
@@ -42,7 +39,6 @@ class WaylandSubsurfaceContext {
   wl_subcompositor* subcompositor = nullptr;
   zwp_linux_dmabuf_v1* dmabuf = nullptr;
   wp_viewporter* viewporter = nullptr;
-  wp_presentation* presentation = nullptr;  // FPSDBG
 
   // Dispatches |queue| as events arrive, so buffer releases and frame
   // callbacks are handled even while CEF sends no frames.
@@ -92,16 +88,21 @@ std::atomic<bool> g_awaiting_paint{false};
 std::atomic<int64_t> g_begin_sent_ms{0};
 // A begin frame on an unchanged page produces no paint: stop waiting then.
 constexpr int64_t kPaintWaitMs = 50;
-// FPSDBG: where a paced cycle goes. begin->paint is CEF producing the frame;
-// paint->begin is waiting for the compositor before the next request.
-std::atomic<int64_t> g_paint_ms{0};
-std::atomic<int64_t> g_lat_sum{0}, g_lat_n{0}, g_lat_max{0};
-std::atomic<int64_t> g_wait_sum{0}, g_wait_n{0}, g_wait_max{0};
-void Accumulate(std::atomic<int64_t>& sum, std::atomic<int64_t>& n,
-                std::atomic<int64_t>& max, int64_t v) {
-  sum += v;
-  ++n;
-  if (v > max) max = v;
+// CEF renders into a small pool and reuses a buffer once its paint callback
+// returns. Asking for the next frame only while the compositor holds at most
+// two of ours (the frame on screen and the one just committed) keeps CEF from
+// writing into a buffer that is still shown, and keeps the GPU queue short.
+constexpr int kMaxHeldBuffers = 2;
+
+// FlutterDesktopViewGetWaylandHandles, looked up at run time so the plugin
+// still loads (and falls back to the texture path) with an embedder that
+// lacks it.
+using GetWaylandHandlesFn = bool (*)(FlutterDesktopViewRef,
+                                     FlutterDesktopWaylandHandles*);
+GetWaylandHandlesFn GetWaylandHandles() {
+  static const auto fn = reinterpret_cast<GetWaylandHandlesFn>(
+      dlsym(RTLD_DEFAULT, "FlutterDesktopViewGetWaylandHandles"));
+  return fn;
 }
 
 int64_t NowMs() {
@@ -155,9 +156,6 @@ void WaylandSubsurfaceContext::OnGlobal(void* data,
   } else if (!strcmp(interface, wp_viewporter_interface.name)) {
     self->viewporter = static_cast<wp_viewporter*>(
         wl_registry_bind(registry, name, &wp_viewporter_interface, 1));
-  } else if (!strcmp(interface, wp_presentation_interface.name)) {  // FPSDBG
-    self->presentation = static_cast<wp_presentation*>(
-        wl_registry_bind(registry, name, &wp_presentation_interface, 1));
   }
 }
 
@@ -173,8 +171,8 @@ std::shared_ptr<WaylandSubsurfaceContext> WaylandSubsurfaceContext::Get(
   }
 
   FlutterDesktopWaylandHandles handles = {};
-  if (!FlutterDesktopViewGetWaylandHandles(view, &handles) ||
-      !handles.subcompositor) {
+  const auto get_handles = GetWaylandHandles();
+  if (!get_handles || !get_handles(view, &handles) || !handles.subcompositor) {
     return nullptr;
   }
   auto context = std::make_shared<WaylandSubsurfaceContext>();
@@ -241,9 +239,6 @@ WaylandSubsurfaceContext::~WaylandSubsurfaceContext() {
   if (viewporter) {
     wp_viewporter_destroy(viewporter);
   }
-  if (presentation) {  // FPSDBG
-    wp_presentation_destroy(presentation);
-  }
   if (registry_) {
     wl_registry_destroy(registry_);
   }
@@ -255,78 +250,14 @@ WaylandSubsurfaceContext::~WaylandSubsurfaceContext() {
   }
 }
 
-// FPSDBG: wp_presentation feedback for the view's frames. The compositor
-// reports each committed frame as presented (with the time it reached the
-// screen) or discarded (replaced before it was shown). Printed about once a
-// second while frames come in.
-namespace presentation_dbg {
-
-struct Stats {
-  int presented = 0;
-  int discarded = 0;
-  uint64_t window_start_ns = 0;  // presentation clock
-  uint64_t last_presented_ns = 0;
-  uint64_t max_gap_ns = 0;
-};
-Stats stats;
-
-void MaybePrint(uint64_t now_ns) {
-  if (stats.window_start_ns == 0) {
-    stats.window_start_ns = now_ns;
-    return;
-  }
-  const uint64_t elapsed = now_ns - stats.window_start_ns;
-  if (elapsed > 2500000000ull) {  // idle gap: start a new window
-    stats = Stats{0, 0, now_ns, stats.last_presented_ns, 0};
-    return;
-  }
-  if (elapsed < 1000000000ull) {
-    return;
-  }
-  std::fprintf(stderr,
-               "[FPSDBG] screen presented   %5.1f/s  discarded %4.1f/s  "
-               "max gap %.0fms\n",
-               stats.presented * 1e9 / elapsed,
-               stats.discarded * 1e9 / elapsed, stats.max_gap_ns / 1e6);
-  stats = Stats{0, 0, now_ns, stats.last_presented_ns, 0};
-}
-
-void OnSyncOutput(void*, struct wp_presentation_feedback*, wl_output*) {}
-
-void OnPresented(void*,
-                 struct wp_presentation_feedback* feedback,
-                 uint32_t tv_sec_hi,
-                 uint32_t tv_sec_lo,
-                 uint32_t tv_nsec,
-                 uint32_t,
-                 uint32_t,
-                 uint32_t,
-                 uint32_t) {
-  const uint64_t ns =
-      ((static_cast<uint64_t>(tv_sec_hi) << 32) | tv_sec_lo) * 1000000000ull +
-      tv_nsec;
-  ++stats.presented;
-  // Gaps longer than 2s are idle time, not a dropped frame.
-  if (stats.last_presented_ns && ns > stats.last_presented_ns &&
-      ns - stats.last_presented_ns < 2000000000ull) {
-    stats.max_gap_ns = std::max(stats.max_gap_ns, ns - stats.last_presented_ns);
-  }
-  stats.last_presented_ns = ns;
-  MaybePrint(ns);
-  wp_presentation_feedback_destroy(feedback);
-}
-
-void OnDiscarded(void*, struct wp_presentation_feedback* feedback) {
-  ++stats.discarded;
-  wp_presentation_feedback_destroy(feedback);
-}
-
-constexpr wp_presentation_feedback_listener kListener = {
-    OnSyncOutput, OnPresented, OnDiscarded};
-
-}  // namespace presentation_dbg
-
 // ── WebviewSubsurface ───────────────────────────────────────────────────────
+
+bool WebviewSubsurface::Supported(FlutterDesktopViewRef view) {
+  FlutterDesktopWaylandHandles handles = {};
+  const auto get_handles = GetWaylandHandles();
+  return view && get_handles && get_handles(view, &handles) &&
+         handles.subcompositor;
+}
 
 std::unique_ptr<WebviewSubsurface> WebviewSubsurface::Create(
     FlutterDesktopViewRef view) {
@@ -351,15 +282,10 @@ WebviewSubsurface::WebviewSubsurface(
   LiveObjects().insert(&popup_);
   Instances().insert(this);
   InitLayer(view_, context_->parent);
-  // A/B (WEBVIEW_CEF_PAGE_ABOVE=1): stack the page over Flutter's surface, so
-  // the compositor culls Flutter under the opaque page instead of blending it
-  // over every page frame. Flutter UI over the webview is hidden then.
-  if (const char* v = std::getenv("WEBVIEW_CEF_PAGE_ABOVE"); v && *v && *v != '0') {
-    std::cerr << "[FPSDBG] page above flutter" << std::endl;
-    wl_subsurface_place_above(view_.subsurface, context_->parent);
-  } else {
-    wl_subsurface_place_below(view_.subsurface, context_->parent);
-  }
+  // Below Flutter's surface, which leaves the webview's rect transparent, so
+  // Flutter UI drawn over the page (menus, sheets, the bottom bar) stays on
+  // top.
+  wl_subsurface_place_below(view_.subsurface, context_->parent);
   // A new subsurface stacks above its parent, so the popup sits over the page.
   InitLayer(popup_, view_.surface);
   wl_surface_commit(popup_.surface);
@@ -368,9 +294,6 @@ WebviewSubsurface::WebviewSubsurface(
 }
 
 WebviewSubsurface::~WebviewSubsurface() {
-  if (lag_fd_ >= 0) {
-    close(lag_fd_);
-  }
   std::lock_guard<std::mutex> lock(SubsurfaceMutex());
   LiveObjects().erase(this);
   LiveObjects().erase(&view_);
@@ -430,12 +353,9 @@ void WebviewSubsurface::OnBufferRelease(void* data, wl_buffer* buffer) {
     return;
   }
   it->second = false;
-  const bool cached =
-      std::any_of(layer->cache.begin(), layer->cache.end(),
-                  [buffer](const auto& c) { return c.buffer == buffer; });
   // The latest frame stays alive so a hidden surface can be shown again
   // without waiting for CEF to repaint.
-  if (buffer != layer->current && !cached) {
+  if (buffer != layer->current) {
     wl_buffer_destroy(buffer);
     layer->buffers.erase(it);
   }
@@ -454,29 +374,6 @@ bool WebviewSubsurface::SetFrame(Layer& layer,
                                   ? DRM_FORMAT_XRGB8888
                                   : DRM_FORMAT_XBGR8888;
 
-  // A/B: reuse the wl_buffer made earlier for this same DMA-BUF.
-  static const bool reuse = [] {
-    const char* v = std::getenv("WEBVIEW_CEF_REUSE_BUFFERS");
-    const bool on = v && *v && *v != '0';
-    std::cerr << "[FPSDBG] reuse wl_buffers: " << (on ? "on" : "off")
-              << std::endl;
-    return on;
-  }();
-  struct stat st = {};
-  const bool keyed = reuse && fstat(fd, &st) == 0;
-  if (keyed) {
-    for (const auto& c : layer.cache) {
-      if (c.dev == st.st_dev && c.ino == st.st_ino && c.offset == offset &&
-          c.stride == stride && c.modifier == modifier && c.width == width &&
-          c.height == height && c.format == drm_format) {
-        layer.current = c.buffer;
-        static fpsdbg::Counter hits("buffer reused");  // FPSDBG
-        hits.Tick();
-        return true;
-      }
-    }
-  }
-
   zwp_linux_buffer_params_v1* params =
       zwp_linux_dmabuf_v1_create_params(context_->dmabuf);
   // libwayland dups |fd| while marshalling, so the caller may close it after.
@@ -490,37 +387,6 @@ bool WebviewSubsurface::SetFrame(Layer& layer,
   }
   wl_buffer_add_listener(buffer, &kBufferListener, &layer);
   layer.buffers[buffer] = false;
-  {  // FPSDBG
-    static fpsdbg::Counter created("buffer created");
-    created.Tick();
-  }
-
-  if (keyed) {
-    // CEF cycles a small pool; a resize brings a new pool. Drop entries
-    // beyond the pool that the compositor no longer holds.
-    constexpr size_t kMaxCached = 6;
-    if (layer.cache.size() >= kMaxCached) {
-      for (auto it = layer.cache.begin(); it != layer.cache.end();) {
-        auto held = layer.buffers.find(it->buffer);
-        const bool busy = it->buffer == layer.current ||
-                          (held != layer.buffers.end() && held->second);
-        if (!busy) {
-          if (held != layer.buffers.end()) {
-            layer.buffers.erase(held);
-          }
-          wl_buffer_destroy(it->buffer);
-          it = layer.cache.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
-    layer.cache.push_back({static_cast<uint64_t>(st.st_dev),
-                           static_cast<uint64_t>(st.st_ino), offset, stride,
-                           modifier, width, height, drm_format, buffer});
-    layer.current = buffer;
-    return true;
-  }
 
   // CEF exports a fresh DMA-BUF for every paint, so each frame gets its own
   // wl_buffer; the previous one goes now, or on release if still on screen.
@@ -619,24 +485,11 @@ bool WebviewSubsurface::ReadyForBeginFrame() {
     if (s->has_pending_) {
       return false;
     }
-    // CEF renders into a pool of 3 buffers and assumes each is free once its
-    // paint callback returns. Let it render only while the compositor holds
-    // at most one of ours (the one on screen), so the buffer it writes next
-    // is one the compositor has released.
     int held = 0;
     for (const auto& [buffer, is_held] : s->view_.buffers) {
       held += is_held ? 1 : 0;
     }
-    // A/B (WEBVIEW_CEF_PACE_DEPTH=2): also let CEF draw while the compositor
-    // still holds the frame on screen and the one just committed; the third
-    // buffer of the pool is then the free one.
-    static const int max_held = [] {
-      const char* d = std::getenv("WEBVIEW_CEF_PACE_DEPTH");
-      const int v = (d && *d) ? std::atoi(d) : 1;
-      std::cerr << "[FPSDBG] pace depth " << v << std::endl;
-      return v >= 2 ? 2 : 1;
-    }();
-    if (held > max_held) {
+    if (held > kMaxHeldBuffers) {
       return false;
     }
   }
@@ -644,13 +497,6 @@ bool WebviewSubsurface::ReadyForBeginFrame() {
 }
 
 void WebviewSubsurface::NoteBeginFrameSent() {
-  {  // FPSDBG
-    const int64_t now = NowMs();
-    const int64_t paint = g_paint_ms;
-    if (paint > g_begin_sent_ms) {
-      Accumulate(g_wait_sum, g_wait_n, g_wait_max, now - paint);
-    }
-  }
   g_begin_sent_ms = NowMs();
   g_awaiting_paint = true;
 }
@@ -659,98 +505,7 @@ void WebviewSubsurface::Present(const CefAcceleratedPaintInfo& info,
                                 const CefRenderHandler::RectList& dirty_rects,
                                 int32_t width,
                                 int32_t height) {
-  {  // FPSDBG
-    const int64_t now = NowMs();
-    if (g_awaiting_paint) {
-      Accumulate(g_lat_sum, g_lat_n, g_lat_max, now - g_begin_sent_ms);
-    }
-    g_paint_ms = now;
-  }
   g_awaiting_paint = false;
-  // A/B: hand each frame to the compositor only when the next one arrives,
-  // so CEF has surely submitted its copy into that buffer to the kernel.
-  static const bool lag = [] {
-    const char* v = std::getenv("WEBVIEW_CEF_LAG_ONE_FRAME");
-    const bool on = v && *v && *v != '0';
-    std::cerr << "[FPSDBG] lag one frame: " << (on ? "on" : "off")
-              << std::endl;
-    return on;
-  }();
-  {  // FPSDBG: does CEF ever deliver an older frame after a newer one?
-    static uint64_t last_ts = 0, last_counter = 0;
-    static int backwards = 0, repeats = 0, total = 0;
-    static int64_t window_ms = 0;
-    const auto& x = info.extra;
-    struct stat st = {};
-    fstat(info.planes[0].fd, &st);
-    ++total;
-    if (x.timestamp < last_ts ||
-        (x.has_capture_counter && x.capture_counter < last_counter)) {
-      ++backwards;
-      std::fprintf(stderr,
-                   "[FPSDBG] BACKWARDS frame: ts %llu after %llu, counter %llu "
-                   "after %llu, inode %lu\n",
-                   (unsigned long long)x.timestamp,
-                   (unsigned long long)last_ts,
-                   (unsigned long long)x.capture_counter,
-                   (unsigned long long)last_counter, (unsigned long)st.st_ino);
-    } else if (x.timestamp == last_ts) {
-      ++repeats;
-    }
-    last_ts = std::max(last_ts, x.timestamp);
-    last_counter = std::max(last_counter, x.capture_counter);
-    const int64_t now = NowMs();
-    if (now - window_ms >= 2000) {
-      std::fprintf(stderr,
-                   "[FPSDBG] frame order: %d frames, %d backwards, %d same-ts, "
-                   "counter %s %llu, inode %lu\n",
-                   total, backwards, repeats,
-                   x.has_capture_counter ? "on" : "off",
-                   (unsigned long long)x.capture_counter,
-                   (unsigned long)st.st_ino);
-      const int64_t ln = std::max<int64_t>(1, g_lat_n.exchange(0));
-      const int64_t wn = std::max<int64_t>(1, g_wait_n.exchange(0));
-      std::fprintf(stderr,
-                   "[FPSDBG] cycle: begin->paint avg/max %.1f/%lldms, "
-                   "paint->next begin avg/max %.1f/%lldms\n",
-                   (double)g_lat_sum.exchange(0) / ln,
-                   (long long)g_lat_max.exchange(0),
-                   (double)g_wait_sum.exchange(0) / wn,
-                   (long long)g_wait_max.exchange(0));
-      window_ms = now;
-      total = backwards = repeats = 0;
-    }
-  }
-  if (!lag) {
-    PresentNow(info, dirty_rects, width, height);
-    return;
-  }
-  const int fd = dup(info.planes[0].fd);
-  if (fd < 0) {
-    return;
-  }
-  const int prev_fd = lag_fd_;
-  CefAcceleratedPaintInfo prev = lag_info_;
-  const int32_t prev_width = lag_width_;
-  const int32_t prev_height = lag_height_;
-  lag_info_ = info;
-  lag_fd_ = fd;
-  lag_width_ = width;
-  lag_height_ = height;
-  if (prev_fd < 0) {
-    return;
-  }
-  prev.planes[0].fd = prev_fd;
-  // Damage whole: the dirty rects belong to the newer frame.
-  PresentNow(prev, CefRenderHandler::RectList(), prev_width, prev_height);
-  close(prev_fd);
-}
-
-void WebviewSubsurface::PresentNow(
-    const CefAcceleratedPaintInfo& info,
-    const CefRenderHandler::RectList& dirty_rects,
-    int32_t width,
-    int32_t height) {
   std::lock_guard<std::mutex> lock(SubsurfaceMutex());
   const auto& plane = info.planes[0];
   if (frame_callback_ &&
@@ -782,8 +537,6 @@ void WebviewSubsurface::PresentNow(
                              dirty_rects.end());
     }
     has_pending_ = true;
-    static fpsdbg::Counter skipped("subsurface skipped");  // FPSDBG
-    skipped.Tick();
     return;
   }
   // Nothing outstanding (or the callback timed out): commit right away.
@@ -809,15 +562,8 @@ void WebviewSubsurface::CommitViewFrame(
   frame_callback_ = wl_surface_frame(view_.surface);
   wl_callback_add_listener(frame_callback_, &kFrameListener, this);
   frame_requested_ms_ = NowMs();
-  if (context_->presentation) {  // FPSDBG: feedback for the next commit
-    wp_presentation_feedback_add_listener(
-        wp_presentation_feedback(context_->presentation, view_.surface),
-        &presentation_dbg::kListener, nullptr);
-  }
   Show(view_, width_, height_, dirty_rects);
   wl_display_flush(context_->display);
-  static fpsdbg::Counter counter("subsurface shown");  // FPSDBG
-  counter.Tick();
 }
 
 void WebviewSubsurface::CommitPendingFrame() {

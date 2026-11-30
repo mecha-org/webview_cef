@@ -3,7 +3,8 @@
 // can be found in the LICENSE file.
 
 #include "webview_handler.h"
-#include "fps_debug.h"  // FPSDBG
+
+#include <atomic>
 
 #include <sstream>
 #include <string>
@@ -92,7 +93,14 @@ float RenderScale(float dpi) {
     }();
     return cap >= 1.0f ? std::min(dpi, cap) : dpi;
 }
+
+std::atomic<bool> g_external_begin_frame{false};
 }  // namespace
+
+namespace webview_cef {
+void setExternalBeginFrame(bool enabled) { g_external_begin_frame = enabled; }
+bool externalBeginFrameEnabled() { return g_external_begin_frame; }
+}  // namespace webview_cef
 
 bool WebviewHandler::OnProcessMessageReceived(
     CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
@@ -576,13 +584,6 @@ void WebviewHandler::createBrowser(std::string url, bool isPrivate, std::functio
     // Capped at 60 by CEF; ignored entirely when external begin frame drives the
     // frames (GPU path below). Kept for the software fallback path.
     browser_settings.windowless_frame_rate = 60;
-    // A/B: WEBVIEW_CEF_FRAME_RATE=30 caps CEF's frame production.
-    if (const char* fr = std::getenv("WEBVIEW_CEF_FRAME_RATE"); fr && *fr)
-    {
-        browser_settings.windowless_frame_rate = std::atoi(fr);
-        std::cerr << "[FPSDBG] windowless_frame_rate="
-                  << browser_settings.windowless_frame_rate << std::endl;
-    }
     CefWindowInfo window_info;
     window_info.SetAsWindowless(0);
 #ifdef WEBVIEW_CEF_GPU_TEXTURE
@@ -598,17 +599,11 @@ void WebviewHandler::createBrowser(std::string url, bool isPrivate, std::functio
     // an IDXGIOutput vblank wait, macOS from a CVDisplayLink.
     window_info.external_begin_frame_enabled = true;
 #else
-    // A/B (eLinux subsurface path): the plugin asks CEF for each frame only
-    // once the compositor has taken the previous one.
-    {
-        const char* paced = std::getenv("WEBVIEW_CEF_PACED");
-        const char* sub = std::getenv("WEBVIEW_CEF_SUBSURFACE");
-        window_info.external_begin_frame_enabled =
-            paced && *paced && *paced != '0' && sub && *sub && *sub != '0';
-        std::cerr << "[FPSDBG] external begin frame: "
-                  << (window_info.external_begin_frame_enabled ? "on" : "off")
-                  << std::endl;
-    }
+    // eLinux with webview subsurfaces: the plugin's pacer asks CEF for each
+    // frame once the compositor has taken the previous one, so CEF never
+    // queues GPU work the screen can't take (see webview_subsurface.cc).
+    window_info.external_begin_frame_enabled =
+        webview_cef::externalBeginFrameEnabled();
 #endif
 #endif
 
@@ -1201,10 +1196,6 @@ void WebviewHandler::OnPopupSize(CefRefPtr<CefBrowser> browser, const CefRect& r
 void WebviewHandler::OnAcceleratedPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::PaintElementType type,
                                         const CefRenderHandler::RectList &dirtyRects, const CefAcceleratedPaintInfo &info)
 {
-    if (type == PET_VIEW) {  // FPSDBG
-        static fpsdbg::Counter counter("cef paints");
-        counter.Tick();
-    }
 #ifdef WEBVIEW_CEF_GPU_TEXTURE
 #if defined(OS_LINUX)
     if (type == PET_POPUP)
