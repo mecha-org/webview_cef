@@ -3,7 +3,7 @@
 # CEF/Chromium version. To bump CEF, change CEF_VERSION below.
 #
 # Linux arm64 instead uses a Mechanix build of the same CEF version with the
-# off-screen rendering patches (see the release notes), published as a GitHub
+# off-screen rendering patches in third/cef-patches, published as a GitHub
 # release. Its download is checked against CEF_MECHA_SHA256.
 set(CEF_CDN "https://cef-builds.spotifycdn.com")
 set(CEF_MECHA_RELEASE "152.0.6-mecha.1")
