@@ -1,7 +1,15 @@
 # Official CEF "Standard Distribution" from the Spotify automated builds CDN
 # (https://cef-builds.spotifycdn.com). All platforms are kept on the same
 # CEF/Chromium version. To bump CEF, change CEF_VERSION below.
+#
+# Linux arm64 instead uses a Mechanix build of the same CEF version with the
+# off-screen rendering patches (see the release notes), published as a GitHub
+# release. Its download is checked against CEF_MECHA_SHA256.
 set(CEF_CDN "https://cef-builds.spotifycdn.com")
+set(CEF_MECHA_RELEASE "152.0.6-mecha.1")
+set(CEF_MECHA_URL "https://github.com/mineshp-mecha/webview_cef/releases/download/cef-${CEF_MECHA_RELEASE}")
+set(CEF_MECHA_SHA256 "75458768ad485ea834293374bdca3ad5d3ad851a233d50aac224ff44a3e4a54f")
+set(cef_prebuilt_sha256 "")
 # set(CEF_VERSION "133.4.8+g99a2ab1+chromium-133.0.6943.142")
 set(CEF_VERSION "152.0.6+g708dc14+chromium-152.0.7977.83")
 # set(CEF_VERSION "149.0.4+g2f1bfd8+chromium-149.0.7827.156")
@@ -12,7 +20,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
            CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" OR
            CMAKE_CXX_COMPILER_TARGET MATCHES "aarch64" OR
            CMAKE_CXX_COMPILER_TARGET MATCHES "arm64")
-        set(cef_prebuilt_version "cef_binary_${CEF_VERSION}_linuxarm64.tar.bz2")
+        set(cef_prebuilt_version "cef_binary_${CEF_MECHA_RELEASE}_linuxarm64_minimal.tar.bz2")
+        set(cef_prebuilt_path "${CEF_MECHA_URL}/${cef_prebuilt_version}")
+        set(cef_prebuilt_sha256 "${CEF_MECHA_SHA256}")
     else()
         set(cef_prebuilt_version "cef_binary_${CEF_VERSION}_linux64.tar.bz2")
     endif()
@@ -30,9 +40,11 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     endif()
 endif()
 
-# The CDN path requires '+' to be percent-encoded as %2B.
-string(REPLACE "+" "%2B" cef_prebuilt_url_name "${cef_prebuilt_version}")
-set(cef_prebuilt_path "${CEF_CDN}/${cef_prebuilt_url_name}")
+if(NOT cef_prebuilt_path)
+    # The CDN path requires '+' to be percent-encoded as %2B.
+    string(REPLACE "+" "%2B" cef_prebuilt_url_name "${cef_prebuilt_version}")
+    set(cef_prebuilt_path "${CEF_CDN}/${cef_prebuilt_url_name}")
+endif()
 
 
 function(extract_file filename extract_dir)
@@ -59,9 +71,17 @@ function(extract_file filename extract_dir)
     file(REMOVE_RECURSE ${temp_dir})
 endfunction()
 
-function(download_file url filename)
+function(download_file url filename sha256)
     message(WARNING "Downloading ${filename} from ${url}")
-    file(DOWNLOAD ${url} ${filename} STATUS SHOW_PROGRESS)
+    if(sha256)
+        set(hash_arg EXPECTED_HASH SHA256=${sha256})
+    endif()
+    file(DOWNLOAD ${url} ${filename} STATUS status SHOW_PROGRESS ${hash_arg})
+    list(GET status 0 code)
+    if(NOT code EQUAL 0)
+        file(REMOVE ${filename})
+        message(FATAL_ERROR "Download of ${url} failed: ${status}")
+    endif()
 endfunction(download_file)
 
 function(prepare_prebuilt_files filepath)
@@ -90,7 +110,7 @@ function(prepare_prebuilt_files filepath)
         file(REMOVE_RECURSE ${filepath}/cmake ${filepath}/Debug ${filepath}/Release ${filepath}/Resources ${filepath}/libcef_dll ${filepath}/libcef_dll_wrapper ${filepath}/include)
         # Also remove the legacy lower-case layout from the old custom Windows package.
         file(REMOVE_RECURSE ${filepath}/debug ${filepath}/release ${filepath}/resources)
-        download_file(${cef_prebuilt_path} ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt.zip)
+        download_file(${cef_prebuilt_path} ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt.zip "${cef_prebuilt_sha256}")
         file(MAKE_DIRECTORY ${filepath})
         extract_file(${CMAKE_CURRENT_SOURCE_DIR}/prebuilt.zip ${filepath})
 
