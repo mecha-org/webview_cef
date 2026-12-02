@@ -4,6 +4,8 @@
 
 #include "webview_handler.h"
 
+#include <atomic>
+
 #include <sstream>
 #include <string>
 #include <iostream>
@@ -19,6 +21,9 @@
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <sstream>
 
 // std::to_string fails for ints on Ubuntu 24.04:
@@ -51,6 +56,78 @@ WebviewHandler::~WebviewHandler() {
     js_callbacks_.clear();
 }
 
+namespace {
+// HiDPI: CEF's accelerated OSR path ignores CefScreenInfo::device_scale_factor
+// on Linux and always renders at view size. So the view is made |dpi| times
+// larger than the Flutter widget (physical pixels) and the page zoomed by
+// |dpi| to keep its CSS layout. Coordinates entering CEF are scaled up by
+// ToView; view coordinates leaving it are scaled down by ToLogical.
+int ToView(int logical, float dpi) {
+    return static_cast<int>(std::lround(logical * dpi));
+}
+
+int ToView(double logical, float dpi) {
+    return static_cast<int>(std::lround(logical * dpi));
+}
+
+int ToLogical(int view, float dpi) {
+    return dpi > 0 ? static_cast<int>(std::lround(view / dpi)) : view;
+}
+
+CefRect ToLogical(const CefRect &rect, float dpi) {
+    return CefRect(ToLogical(rect.x, dpi), ToLogical(rect.y, dpi),
+                   ToLogical(rect.width, dpi), ToLogical(rect.height, dpi));
+}
+
+// Chromium zoom factor is 1.2^level.
+double ZoomLevelFor(float dpi) {
+    return dpi > 0 ? std::log(dpi) / std::log(1.2) : 0.0;
+}
+
+// The scale CEF renders at: |dpi|, capped at kDefaultMaxRenderScale or
+// WEBVIEW_CEF_MAX_RENDER_SCALE (0 removes the cap). Raster cost grows with the
+// square of the scale, so a cap trades sharpness for speed on weak GPUs; the
+// compositor scales the frame up to fit.
+constexpr float kDefaultMaxRenderScale = 2.0f;
+
+// Performance mode renders pages at 1x while the UI stays at the display
+// scale: softer page text, but about 60 fps instead of about 40 at 2x on
+// Comet. It is on by default in eLinux builds (WEBVIEW_CEF_PERFORMANCE_MODE)
+// and off elsewhere; PERFORMANCE_MODE=0 or =1 overrides the default. An
+// explicit WEBVIEW_CEF_MAX_RENDER_SCALE takes precedence over both.
+#ifdef WEBVIEW_CEF_PERFORMANCE_MODE
+constexpr bool kPerformanceModeDefault = true;
+#else
+constexpr bool kPerformanceModeDefault = false;
+#endif
+
+bool PerformanceMode() {
+    const char* value = std::getenv("PERFORMANCE_MODE");
+    if (value && value[0] != '\0' && value[1] == '\0' &&
+        (value[0] == '0' || value[0] == '1')) {
+        return value[0] == '1';
+    }
+    return kPerformanceModeDefault;
+}
+
+float RenderScale(float dpi) {
+    static const float cap = [] {
+        if (const char* value = std::getenv("WEBVIEW_CEF_MAX_RENDER_SCALE")) {
+            return std::strtof(value, nullptr);
+        }
+        return PerformanceMode() ? 1.0f : kDefaultMaxRenderScale;
+    }();
+    return cap >= 1.0f ? std::min(dpi, cap) : dpi;
+}
+
+std::atomic<bool> g_external_begin_frame{false};
+}  // namespace
+
+namespace webview_cef {
+void setExternalBeginFrame(bool enabled) { g_external_begin_frame = enabled; }
+bool externalBeginFrameEnabled() { return g_external_begin_frame; }
+}  // namespace webview_cef
+
 bool WebviewHandler::OnProcessMessageReceived(
     CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
      CefProcessId source_process, CefRefPtr<CefProcessMessage> message)
@@ -65,9 +142,13 @@ bool WebviewHandler::OnProcessMessageReceived(
         if (editable && args->GetSize() > 4) {
             inputHint = args->GetString(4).ToString();
         }
-        onFocusedNodeChangeMessage(browser->GetIdentifier(), editable, inputHint);
-        if (editable) {
-            onImeCompositionRangeChangedMessage(browser->GetIdentifier(), message->GetArgumentList()->GetInt(1), message->GetArgumentList()->GetInt(2), message->GetArgumentList()->GetInt(3));
+        if (onFocusedNodeChangeMessage) {
+            onFocusedNodeChangeMessage(browser->GetIdentifier(), editable, inputHint);
+        }
+        if (editable && onImeCompositionRangeChangedMessage) {
+            auto bit = browser_map_.find(browser->GetIdentifier());
+            const float dpi = bit != browser_map_.end() ? bit->second.dpi : 1.0f;
+            onImeCompositionRangeChangedMessage(browser->GetIdentifier(), ToLogical(args->GetInt(1), dpi), ToLogical(args->GetInt(2), dpi), ToLogical(args->GetInt(3), dpi));
         }
     }
     else if(message_name == kJSCallCppFunctionMessage)
@@ -233,6 +314,12 @@ void WebviewHandler::OnLoadError(CefRefPtr<CefBrowser> browser,
 
 void WebviewHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                                  CefLoadHandler::TransitionType transition_type) {
+    if (frame->IsMain()) {
+        auto it = browser_map_.find(browser->GetIdentifier());
+        if (it != browser_map_.end()) {
+            browser->GetHost()->SetZoomLevel(ZoomLevelFor(it->second.dpi));
+        }
+    }
     if(onLoadStart){
         onLoadStart(browser->GetIdentifier(), frame->GetURL());
     }
@@ -515,6 +602,11 @@ void WebviewHandler::createBrowser(std::string url, bool isPrivate, std::functio
 	}
 #endif
     CefBrowserSettings browser_settings ;
+    // Opaque white behind pages that set no background, as in Chrome. Must be
+    // set here: for an off-screen browser CEF reads this value first and takes
+    // 0 (its default) as "transparent", so CefSettings.background_color is
+    // never consulted. Transparent pages showed black on the device.
+    browser_settings.background_color = CefColorSetARGB(255, 255, 255, 255);
     // Capped at 60 by CEF; ignored entirely when external begin frame drives the
     // frames (GPU path below). Kept for the software fallback path.
     browser_settings.windowless_frame_rate = 60;
@@ -533,7 +625,11 @@ void WebviewHandler::createBrowser(std::string url, bool isPrivate, std::functio
     // an IDXGIOutput vblank wait, macOS from a CVDisplayLink.
     window_info.external_begin_frame_enabled = true;
 #else
-    window_info.external_begin_frame_enabled = false;
+    // eLinux with webview subsurfaces: the plugin's pacer asks CEF for each
+    // frame once the compositor has taken the previous one, so CEF never
+    // queues GPU work the screen can't take (see webview_subsurface.cc).
+    window_info.external_begin_frame_enabled =
+        webview_cef::externalBeginFrameEnabled();
 #endif
 #endif
 
@@ -593,9 +689,13 @@ void WebviewHandler::sendScrollEvent(int browserId, int x, int y, int deltaX, in
     auto it = browser_map_.find(browserId);
     if (it != browser_map_.end())
     {
+        const float dpi = it->second.dpi;
         CefMouseEvent ev;
-        ev.x = x;
-        ev.y = y;
+        ev.x = ToView(x, dpi);
+        ev.y = ToView(y, dpi);
+        // Deltas are view pixels too; scaling keeps the CSS scroll distance.
+        deltaX = ToView(deltaX, dpi);
+        deltaY = ToView(deltaY, dpi);
 
 #ifndef __APPLE__
         // The scrolling direction on Windows and Linux is different from MacOS
@@ -610,23 +710,34 @@ void WebviewHandler::sendTouchEvent(int browserId, const CefTouchEvent &ev)
     auto it = browser_map_.find(browserId);
     if (it != browser_map_.end())
     {
-        it->second.browser->GetHost()->SendTouchEvent(ev);
+        const float dpi = it->second.dpi;
+        CefTouchEvent view_ev = ev;
+        view_ev.x = ev.x * dpi;
+        view_ev.y = ev.y * dpi;
+        view_ev.radius_x = ev.radius_x * dpi;
+        view_ev.radius_y = ev.radius_y * dpi;
+        it->second.browser->GetHost()->SendTouchEvent(view_ev);
     }
 }
 
-void WebviewHandler::changeSize(int browserId, float a_dpi, int w, int h)
+void WebviewHandler::changeSize(int browserId, float a_dpi, double w, double h)
 {
     auto it = browser_map_.find(browserId);
     if (it != browser_map_.end()) {
-        const bool scaleChanged = it->second.dpi != a_dpi;
-        it->second.dpi = a_dpi;
+        // |dpi| holds the render scale from here on; every view <-> logical
+        // conversion uses it, so a capped scale stays consistent.
+        const float scale = RenderScale(a_dpi);
+        const bool dpi_changed = it->second.dpi != scale;
+        std::cerr << "webview_cef: browser " << browserId << " view " << w << "x"
+                  << h << " @" << a_dpi << "x render @" << scale << "x -> CEF "
+                  << ToView(w, scale) << "x" << ToView(h, scale) << std::endl;
+        it->second.dpi = scale;
         it->second.width = w;
         it->second.height = h;
-        if (scaleChanged) {
-            // Re-query GetScreenInfo; WasResized alone keeps the old scale.
-            it->second.browser->GetHost()->NotifyScreenInfoChanged();
-        }
         it->second.browser->GetHost()->WasResized();
+        if (dpi_changed) {
+            it->second.browser->GetHost()->SetZoomLevel(ZoomLevelFor(scale));
+        }
     }
 }
 
@@ -635,8 +746,8 @@ void WebviewHandler::cursorClick(int browserId, int x, int y, bool up)
     auto it = browser_map_.find(browserId);
     if (it != browser_map_.end()) {
         CefMouseEvent ev;
-        ev.x = x;
-        ev.y = y;
+        ev.x = ToView(x, it->second.dpi);
+        ev.y = ToView(y, it->second.dpi);
         ev.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
         if(up && it->second.is_dragging) {
             it->second.browser->GetHost()->DragTargetDrop(ev);
@@ -653,8 +764,8 @@ void WebviewHandler::cursorMove(int browserId, int x , int y, bool dragging)
     auto it = browser_map_.find(browserId);
     if (it != browser_map_.end()) {
         CefMouseEvent ev;
-        ev.x = x;
-        ev.y = y;
+        ev.x = ToView(x, it->second.dpi);
+        ev.y = ToView(y, it->second.dpi);
         if(dragging) {
             ev.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
         }
@@ -694,7 +805,8 @@ void WebviewHandler::OnImeCompositionRangeChanged(CefRefPtr<CefBrowser> browser,
         if (it->second.is_ime_commit) {
             auto lastCharacter = character_bounds.back();
             it->second.prev_ime_position = lastCharacter;
-            onImeCompositionRangeChangedMessage(browser->GetIdentifier(), lastCharacter.x + lastCharacter.width, lastCharacter.y + lastCharacter.height, lastCharacter.height);
+            const float dpi = it->second.dpi;
+            onImeCompositionRangeChangedMessage(browser->GetIdentifier(), ToLogical(lastCharacter.x + lastCharacter.width, dpi), ToLogical(lastCharacter.y + lastCharacter.height, dpi), ToLogical(lastCharacter.height, dpi));
             it->second.is_ime_commit = false;
         }
         else
@@ -702,7 +814,8 @@ void WebviewHandler::OnImeCompositionRangeChanged(CefRefPtr<CefBrowser> browser,
             auto firstCharacter = character_bounds.front();
             if (firstCharacter != it->second.prev_ime_position) {
                 it->second.prev_ime_position = firstCharacter;
-                onImeCompositionRangeChangedMessage(browser->GetIdentifier(), firstCharacter.x, firstCharacter.y + firstCharacter.height, firstCharacter.height);
+                const float dpi = it->second.dpi;
+                onImeCompositionRangeChangedMessage(browser->GetIdentifier(), ToLogical(firstCharacter.x, dpi), ToLogical(firstCharacter.y + firstCharacter.height, dpi), ToLogical(firstCharacter.height, dpi));
             }
         }
     }
@@ -1043,29 +1156,14 @@ void WebviewHandler::GetViewRect(CefRefPtr<CefBrowser> browser, CefRect &rect) {
     }
     rect.x = rect.y = 0;
     
-    if (it->second.width < 1) {
-        rect.width = 1;
-    } else {
-        rect.width = it->second.width;
-    }
-    
-    if (it->second.height < 1) {
-        rect.height = 1;
-    } else {
-        rect.height = it->second.height;
-    }
+    rect.width = std::max(1, ToView(it->second.width, it->second.dpi));
+    rect.height = std::max(1, ToView(it->second.height, it->second.dpi));
 }
 
 bool WebviewHandler::GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) {
-    auto it = browser_map_.find(browser->GetIdentifier());
-    if (it == browser_map_.end() || it->second.dpi <= 0.0f) {
-        return false;
-    }
-    // Must return true: CEF ignores |screen_info| otherwise and renders at a
-    // scale of 1.0, which Flutter then stretches to the physical size (blurry
-    // pages on any display whose device pixel ratio is above 1).
-    screen_info.device_scale_factor = it->second.dpi;
-    return true;
+    // HiDPI is done by view size + page zoom (see ToView); the accelerated OSR
+    // path ignores device_scale_factor, so CEF keeps its default of 1.
+    return false;
 }
 
 void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::PaintElementType type,
@@ -1082,8 +1180,6 @@ void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::Pa
         auto it = browser_map_.find(browserId);
         if (it != browser_map_.end())
         {
-            it->second.width = w;
-            it->second.height = h;
         }
         
         if (onPaintCallback != nullptr) {
@@ -1092,18 +1188,69 @@ void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::Pa
     }
 }
 
+void WebviewHandler::OnPopupShow(CefRefPtr<CefBrowser> browser, bool show)
+{
+    auto it = browser_map_.find(browser->GetIdentifier());
+    if (it == browser_map_.end()) {
+        return;
+    }
+    it->second.popup_visible = show;
+    if (!show) {
+        it->second.popup_rect = CefRect();
+        // The popup area was never part of the view frame, so nothing needs
+        // repainting; the host just stops drawing the popup.
+    }
+    if (onPopupChanged) {
+        onPopupChanged(browser->GetIdentifier(), show,
+                       ToLogical(it->second.popup_rect, it->second.dpi));
+    }
+}
+
+void WebviewHandler::OnPopupSize(CefRefPtr<CefBrowser> browser, const CefRect& rect)
+{
+    auto it = browser_map_.find(browser->GetIdentifier());
+    if (it == browser_map_.end()) {
+        return;
+    }
+    it->second.popup_rect = rect;
+    if (it->second.popup_visible && onPopupChanged) {
+        onPopupChanged(browser->GetIdentifier(), true,
+                       ToLogical(rect, it->second.dpi));
+    }
+}
+
 void WebviewHandler::OnAcceleratedPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::PaintElementType type,
                                         const CefRenderHandler::RectList &dirtyRects, const CefAcceleratedPaintInfo &info)
 {
 #ifdef WEBVIEW_CEF_GPU_TEXTURE
+#if defined(OS_LINUX)
+    if (type == PET_POPUP)
+    {
+        auto it = browser_map_.find(browser->GetIdentifier());
+        if (it != browser_map_.end() && it->second.popup_visible &&
+            onAcceleratedPopupPaintCallback != nullptr)
+        {
+            // Popup frames are sized like the popup rect, in view pixels.
+            const CefRect &rect = it->second.popup_rect;
+            onAcceleratedPopupPaintCallback(browser->GetIdentifier(), info,
+                                            dirtyRects, rect.width, rect.height);
+        }
+        return;
+    }
+#else
+    if (type == PET_POPUP)
+    {
+        return;
+    }
+#endif
     if (!browser->IsPopup() && onAcceleratedPaintCallback != nullptr)
     {
         received_accelerated_frame_ = true;
         int w = 0, h = 0;
         auto it = browser_map_.find(browser->GetIdentifier());
         if (it != browser_map_.end()) {
-            w = it->second.width;
-            h = it->second.height;
+            w = ToView(it->second.width, it->second.dpi);
+            h = ToView(it->second.height, it->second.dpi);
             // A produced frame means the browser is render/input-ready. With
             // external_begin_frame a SetFocus issued right after creation can be
             // dropped (the browser wasn't ready yet), which left the webview
@@ -1130,7 +1277,7 @@ void WebviewHandler::OnAcceleratedPaint(CefRefPtr<CefBrowser> browser, CefRender
 #if defined(OS_LINUX)
         if (onAcceleratedPaintInfoCallback != nullptr)
         {
-            onAcceleratedPaintInfoCallback(browser->GetIdentifier(), info, w, h);
+            onAcceleratedPaintInfoCallback(browser->GetIdentifier(), info, dirtyRects, w, h);
         }
 #endif
     }
@@ -1173,7 +1320,10 @@ bool WebviewHandler::RunQuickMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFr
     }
     it->second.quick_menu_callback = callback;
     if (onQuickMenuEvent) {
-        onQuickMenuEvent(browser->GetIdentifier(), true, location.x, location.y, size.width, size.height, edit_state_flags);
+        // CEF reports view coordinates; Dart works in logical pixels.
+        const CefRect rect = ToLogical(
+            CefRect(location.x, location.y, size.width, size.height), it->second.dpi);
+        onQuickMenuEvent(browser->GetIdentifier(), true, rect.x, rect.y, rect.width, rect.height, edit_state_flags);
     }
     return true;
 }
@@ -1191,14 +1341,22 @@ void WebviewHandler::OnQuickMenuDismissed(CefRefPtr<CefBrowser> browser, CefRefP
 
 void WebviewHandler::GetTouchHandleSize(CefRefPtr<CefBrowser> browser, cef_horizontal_alignment_t orientation, CefSize& size)
 {
-    size = CefSize(kTouchHandleSize, kTouchHandleSize);
+    // kTouchHandleSize is in logical pixels; Chromium hit-tests in view
+    // coordinates.
+    auto it = browser_map_.find(browser->GetIdentifier());
+    const float dpi = it != browser_map_.end() ? it->second.dpi : 1.0f;
+    size = CefSize(ToView(kTouchHandleSize, dpi), ToView(kTouchHandleSize, dpi));
 }
 
 void WebviewHandler::OnTouchHandleStateChanged(CefRefPtr<CefBrowser> browser, const CefTouchHandleState& state)
 {
     if (onTouchHandleEvent) {
+        // The origin is in view coordinates; Dart works in logical pixels.
+        auto it = browser_map_.find(browser->GetIdentifier());
+        const float dpi = it != browser_map_.end() ? it->second.dpi : 1.0f;
         onTouchHandleEvent(browser->GetIdentifier(), state.touch_handle_id, state.flags, state.enabled,
-                           state.orientation, state.origin.x, state.origin.y, state.alpha);
+                           state.orientation, ToLogical(state.origin.x, dpi),
+                           ToLogical(state.origin.y, dpi), state.alpha);
     }
 }
 
