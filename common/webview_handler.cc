@@ -66,6 +66,10 @@ int ToView(int logical, float dpi) {
     return static_cast<int>(std::lround(logical * dpi));
 }
 
+int ToView(double logical, float dpi) {
+    return static_cast<int>(std::lround(logical * dpi));
+}
+
 int ToLogical(int view, float dpi) {
     return dpi > 0 ? static_cast<int>(std::lround(view / dpi)) : view;
 }
@@ -86,10 +90,32 @@ double ZoomLevelFor(float dpi) {
 // compositor scales the frame up to fit.
 constexpr float kDefaultMaxRenderScale = 2.0f;
 
+// Performance mode renders pages at 1x while the UI stays at the display
+// scale: softer page text, but about 60 fps instead of about 40 at 2x on
+// Comet. It is on by default in eLinux builds (WEBVIEW_CEF_PERFORMANCE_MODE)
+// and off elsewhere; PERFORMANCE_MODE=0 or =1 overrides the default. An
+// explicit WEBVIEW_CEF_MAX_RENDER_SCALE takes precedence over both.
+#ifdef WEBVIEW_CEF_PERFORMANCE_MODE
+constexpr bool kPerformanceModeDefault = true;
+#else
+constexpr bool kPerformanceModeDefault = false;
+#endif
+
+bool PerformanceMode() {
+    const char* value = std::getenv("PERFORMANCE_MODE");
+    if (value && value[0] != '\0' && value[1] == '\0' &&
+        (value[0] == '0' || value[0] == '1')) {
+        return value[0] == '1';
+    }
+    return kPerformanceModeDefault;
+}
+
 float RenderScale(float dpi) {
     static const float cap = [] {
-        const char* value = std::getenv("WEBVIEW_CEF_MAX_RENDER_SCALE");
-        return value ? std::strtof(value, nullptr) : kDefaultMaxRenderScale;
+        if (const char* value = std::getenv("WEBVIEW_CEF_MAX_RENDER_SCALE")) {
+            return std::strtof(value, nullptr);
+        }
+        return PerformanceMode() ? 1.0f : kDefaultMaxRenderScale;
     }();
     return cap >= 1.0f ? std::min(dpi, cap) : dpi;
 }
@@ -694,7 +720,7 @@ void WebviewHandler::sendTouchEvent(int browserId, const CefTouchEvent &ev)
     }
 }
 
-void WebviewHandler::changeSize(int browserId, float a_dpi, int w, int h)
+void WebviewHandler::changeSize(int browserId, float a_dpi, double w, double h)
 {
     auto it = browser_map_.find(browserId);
     if (it != browser_map_.end()) {
@@ -1294,7 +1320,10 @@ bool WebviewHandler::RunQuickMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFr
     }
     it->second.quick_menu_callback = callback;
     if (onQuickMenuEvent) {
-        onQuickMenuEvent(browser->GetIdentifier(), true, location.x, location.y, size.width, size.height, edit_state_flags);
+        // CEF reports view coordinates; Dart works in logical pixels.
+        const CefRect rect = ToLogical(
+            CefRect(location.x, location.y, size.width, size.height), it->second.dpi);
+        onQuickMenuEvent(browser->GetIdentifier(), true, rect.x, rect.y, rect.width, rect.height, edit_state_flags);
     }
     return true;
 }
@@ -1312,14 +1341,22 @@ void WebviewHandler::OnQuickMenuDismissed(CefRefPtr<CefBrowser> browser, CefRefP
 
 void WebviewHandler::GetTouchHandleSize(CefRefPtr<CefBrowser> browser, cef_horizontal_alignment_t orientation, CefSize& size)
 {
-    size = CefSize(kTouchHandleSize, kTouchHandleSize);
+    // kTouchHandleSize is in logical pixels; Chromium hit-tests in view
+    // coordinates.
+    auto it = browser_map_.find(browser->GetIdentifier());
+    const float dpi = it != browser_map_.end() ? it->second.dpi : 1.0f;
+    size = CefSize(ToView(kTouchHandleSize, dpi), ToView(kTouchHandleSize, dpi));
 }
 
 void WebviewHandler::OnTouchHandleStateChanged(CefRefPtr<CefBrowser> browser, const CefTouchHandleState& state)
 {
     if (onTouchHandleEvent) {
+        // The origin is in view coordinates; Dart works in logical pixels.
+        auto it = browser_map_.find(browser->GetIdentifier());
+        const float dpi = it != browser_map_.end() ? it->second.dpi : 1.0f;
         onTouchHandleEvent(browser->GetIdentifier(), state.touch_handle_id, state.flags, state.enabled,
-                           state.orientation, state.origin.x, state.origin.y, state.alpha);
+                           state.orientation, ToLogical(state.origin.x, dpi),
+                           ToLogical(state.origin.y, dpi), state.alpha);
     }
 }
 

@@ -452,11 +452,12 @@ class WebviewCefPlugin : public flutter::Plugin {
       return true;
     }
     if (subsurface) {
-      auto number = [&](size_t i) {
-        return static_cast<int32_t>(std::lround(std::get<double>((*list)[i])));
-      };
+      auto number = [&](size_t i) { return std::get<double>((*list)[i]); };
+      // Older Dart code sends no device pixel ratio (index 6): 0 treats
+      // logical pixels as surface coordinates, as before.
+      const double device_pixel_ratio = list->size() > 6 ? number(6) : 0.0;
       subsurface->SetRect(number(1), number(2), number(3), number(4),
-                          std::get<bool>((*list)[5]));
+                          device_pixel_ratio, std::get<bool>((*list)[5]));
     }
     result->Success();
     return true;

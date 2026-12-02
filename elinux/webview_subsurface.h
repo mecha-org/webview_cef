@@ -51,9 +51,16 @@ class WebviewSubsurface {
   static bool ReadyForBeginFrame();
   static void NoteBeginFrameSent();
 
-  // Places the webview in the parent surface's coordinates (Flutter logical
-  // pixels). A hidden subsurface keeps no buffer attached.
-  void SetRect(int32_t x, int32_t y, int32_t width, int32_t height,
+  // Places the webview at a rect in Flutter logical pixels, which
+  // |device_pixel_ratio| (Flutter's scale) and the window's surface scale
+  // (from the embedder, else the output scale) convert to the parent
+  // surface's coordinates. A hidden subsurface keeps no buffer
+  // attached.
+  void SetRect(double logical_x,
+               double logical_y,
+               double logical_width,
+               double logical_height,
+               double device_pixel_ratio,
                bool visible);
 
   // Attaches the frame and damages only |dirty_rects| (buffer pixels). Called
@@ -65,8 +72,8 @@ class WebviewSubsurface {
                int32_t width,
                int32_t height);
 
-  // Shows the popup at |rect| (webview logical pixels) or hides it.
-  void SetPopup(bool visible, const CefRect& rect);
+  // Shows the popup at |logical_rect| (webview logical pixels) or hides it.
+  void SetPopup(bool visible, const CefRect& logical_rect);
 
   // Like Present, for the popup's frames.
   void PresentPopup(const CefAcceleratedPaintInfo& info,
@@ -159,13 +166,17 @@ class WebviewSubsurface {
   PendingFrame pending_;
   bool has_pending_ = false;
 
+  // Surface coordinate units per Flutter logical pixel, from the last
+  // SetRect (device pixel ratio / surface scale).
+  double surface_scale_ = 1.0;
+  // In surface coordinates.
   int32_t x_ = 0;
   int32_t y_ = 0;
   int32_t width_ = 0;
   int32_t height_ = 0;
   bool visible_ = false;
   bool popup_visible_ = false;
-  CefRect popup_rect_;
+  CefRect popup_rect_;  // In surface coordinates.
 };
 
 }  // namespace webview_cef

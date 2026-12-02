@@ -557,7 +557,7 @@ namespace webview_cef {
 			const auto dpi = webview_value_get_double(webview_value_get_list_value(values, 1));
 			const auto width = webview_value_get_double(webview_value_get_list_value(values, 2));
 			const auto height = webview_value_get_double(webview_value_get_list_value(values, 3));
-			m_handler->changeSize(browserId, (float)dpi, (int)std::round(width), (int)std::round(height));
+			m_handler->changeSize(browserId, (float)dpi, width, height);
 			result(1, nullptr);
 		}
 		else if (name.compare("cursorClickDown") == 0 

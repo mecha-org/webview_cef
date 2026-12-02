@@ -58,6 +58,13 @@ if(WEBVIEW_CEF_GPU_TEXTURE)
   target_compile_definitions(${PLUGIN_NAME} PRIVATE WEBVIEW_CEF_GPU_TEXTURE)
 endif()
 
+# Render pages at 1x by default (PERFORMANCE_MODE=0 at runtime renders them
+# at the display scale instead).
+option(WEBVIEW_CEF_PERFORMANCE_MODE "Render pages at 1x by default" ON)
+if(WEBVIEW_CEF_PERFORMANCE_MODE)
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE WEBVIEW_CEF_PERFORMANCE_MODE)
+endif()
+
 # Wayland subsurface presentation (default on Wayland; WEBVIEW_CEF_SUBSURFACE=0
 # at runtime forces the Flutter texture path).
 find_package(PkgConfig REQUIRED)

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -461,6 +462,9 @@ class WebViewController extends ValueNotifier<bool> {
       rect.width,
       rect.height,
       visible,
+      // Lets the plugin convert logical pixels to Wayland surface
+      // coordinates when Flutter's scale differs from the display's.
+      ui.PlatformDispatcher.instance.views.first.devicePixelRatio,
     ]));
   }
 

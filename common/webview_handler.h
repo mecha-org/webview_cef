@@ -26,8 +26,10 @@
 
 struct browser_info{
     CefRefPtr<CefBrowser> browser;
-    uint32_t width = 1;
-    uint32_t height = 1;
+    // Flutter logical pixels, unrounded: logical x render scale must give
+    // back the widget's whole physical size at fractional scales.
+    double width = 1;
+    double height = 1;
     float dpi = 1.0;
     bool is_dragging = false;
     CefRect prev_ime_position = CefRect();
@@ -272,7 +274,7 @@ public:
 
     void sendScrollEvent(int browserId, int x, int y, int deltaX, int deltaY);
     void sendTouchEvent(int browserId, const CefTouchEvent &ev);
-    void changeSize(int browserId, float a_dpi, int width, int height);
+    void changeSize(int browserId, float a_dpi, double width, double height);
     void cursorClick(int browserId, int x, int y, bool up);
     void cursorMove(int browserId, int x, int y, bool dragging);
     void sendKeyEvent(CefKeyEvent& ev);

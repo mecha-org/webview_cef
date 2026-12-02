@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <vector>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -32,6 +34,7 @@ class WaylandSubsurfaceContext {
 
   ~WaylandSubsurfaceContext();
 
+  FlutterDesktopViewRef view = nullptr;
   wl_display* display = nullptr;
   wl_surface* parent = nullptr;
   wl_event_queue* queue = nullptr;
@@ -39,6 +42,11 @@ class WaylandSubsurfaceContext {
   wl_subcompositor* subcompositor = nullptr;
   zwp_linux_dmabuf_v1* dmabuf = nullptr;
   wp_viewporter* viewporter = nullptr;
+  // Outputs, for their integer scale: with an embedder that does not report
+  // its surface scale, Wayland surface coordinates are physical pixels / that
+  // scale.
+  std::vector<wl_output*> outputs;
+  std::atomic<int32_t> output_scale{1};
 
   // Dispatches |queue| as events arrive, so buffer releases and frame
   // callbacks are handled even while CEF sends no frames.
@@ -52,6 +60,15 @@ class WaylandSubsurfaceContext {
                        const char* interface,
                        uint32_t version);
   static void OnGlobalRemove(void* data, wl_registry* registry, uint32_t name) {}
+
+  // wl_output_listener (version 2).
+  static void OnOutputGeometry(void*, wl_output*, int32_t, int32_t, int32_t,
+                               int32_t, int32_t, const char*, const char*,
+                               int32_t) {}
+  static void OnOutputMode(void*, wl_output*, uint32_t, int32_t, int32_t,
+                           int32_t) {}
+  static void OnOutputDone(void*, wl_output*) {}
+  static void OnOutputScale(void* data, wl_output*, int32_t factor);
 
  private:
   bool Init(const FlutterDesktopWaylandHandles& handles);
@@ -102,6 +119,16 @@ using GetWaylandHandlesFn = bool (*)(FlutterDesktopViewRef,
 GetWaylandHandlesFn GetWaylandHandles() {
   static const auto fn = reinterpret_cast<GetWaylandHandlesFn>(
       dlsym(RTLD_DEFAULT, "FlutterDesktopViewGetWaylandHandles"));
+  return fn;
+}
+
+// FlutterDesktopViewGetWaylandSurfaceScale: physical pixels per surface
+// coordinate unit of the Flutter window, fractional (e.g. 2.75) when the
+// compositor's scale is. Newer embedders only.
+using GetWaylandSurfaceScaleFn = double (*)(FlutterDesktopViewRef);
+GetWaylandSurfaceScaleFn GetWaylandSurfaceScale() {
+  static const auto fn = reinterpret_cast<GetWaylandSurfaceScaleFn>(
+      dlsym(RTLD_DEFAULT, "FlutterDesktopViewGetWaylandSurfaceScale"));
   return fn;
 }
 
@@ -156,6 +183,24 @@ void WaylandSubsurfaceContext::OnGlobal(void* data,
   } else if (!strcmp(interface, wp_viewporter_interface.name)) {
     self->viewporter = static_cast<wp_viewporter*>(
         wl_registry_bind(registry, name, &wp_viewporter_interface, 1));
+  } else if (!strcmp(interface, wl_output_interface.name) && version >= 2) {
+    static const wl_output_listener kOutputListener = {
+        OnOutputGeometry, OnOutputMode, OnOutputDone, OnOutputScale};
+    auto* output = static_cast<wl_output*>(
+        wl_registry_bind(registry, name, &wl_output_interface, 2));
+    wl_output_add_listener(output, &kOutputListener, self);
+    self->outputs.push_back(output);
+  }
+}
+
+void WaylandSubsurfaceContext::OnOutputScale(void* data,
+                                             wl_output*,
+                                             int32_t factor) {
+  // One display on the devices we target; with several, the largest scale
+  // matches the embedder's choice for the window's buffer.
+  auto* self = static_cast<WaylandSubsurfaceContext*>(data);
+  if (factor > self->output_scale) {
+    self->output_scale = factor;
   }
 }
 
@@ -176,6 +221,7 @@ std::shared_ptr<WaylandSubsurfaceContext> WaylandSubsurfaceContext::Get(
     return nullptr;
   }
   auto context = std::make_shared<WaylandSubsurfaceContext>();
+  context->view = view;
   if (!context->Init(handles)) {
     return nullptr;
   }
@@ -203,6 +249,8 @@ bool WaylandSubsurfaceContext::Init(
   registry_ = wl_display_get_registry(display_wrapper);
   wl_proxy_wrapper_destroy(display_wrapper);
   wl_registry_add_listener(registry_, &kRegistryListener, this);
+  wl_display_roundtrip_queue(display, queue);
+  // A second roundtrip delivers the outputs' scale events.
   wl_display_roundtrip_queue(display, queue);
 
   if (!compositor || !subcompositor || !dmabuf || !viewporter) {
@@ -238,6 +286,9 @@ WaylandSubsurfaceContext::~WaylandSubsurfaceContext() {
   }
   if (viewporter) {
     wp_viewporter_destroy(viewporter);
+  }
+  for (wl_output* output : outputs) {
+    wl_output_destroy(output);
   }
   if (registry_) {
     wl_registry_destroy(registry_);
@@ -439,12 +490,32 @@ bool WebviewSubsurface::PopupShown() const {
   return popup_visible_ && popup_rect_.width > 0 && popup_rect_.height > 0;
 }
 
-void WebviewSubsurface::SetRect(int32_t x,
-                                int32_t y,
-                                int32_t width,
-                                int32_t height,
+void WebviewSubsurface::SetRect(double logical_x,
+                                double logical_y,
+                                double logical_width,
+                                double logical_height,
+                                double device_pixel_ratio,
                                 bool visible) {
   std::lock_guard<std::mutex> lock(SubsurfaceMutex());
+  // Flutter logical pixels -> surface coordinates. 1 whenever Flutter's
+  // scale equals the surface's, e.g. 2 and 2 or 2.75 and 2.75. Runs on the
+  // platform thread, like the embedder's scale updates.
+  double window_scale = 0;
+  if (const auto get_scale = GetWaylandSurfaceScale()) {
+    window_scale = get_scale(context_->view);
+  }
+  if (window_scale <= 0) {
+    window_scale = context_->output_scale;
+  }
+  surface_scale_ = device_pixel_ratio > 0 && window_scale > 0
+                       ? device_pixel_ratio / window_scale
+                       : 1.0;
+  const int32_t x = static_cast<int32_t>(std::lround(logical_x * surface_scale_));
+  const int32_t y = static_cast<int32_t>(std::lround(logical_y * surface_scale_));
+  const int32_t width =
+      static_cast<int32_t>(std::lround(logical_width * surface_scale_));
+  const int32_t height =
+      static_cast<int32_t>(std::lround(logical_height * surface_scale_));
   visible = visible && width > 0 && height > 0;
   if (x == x_ && y == y_ && width == width_ && height == height_ &&
       visible == visible_) {
@@ -615,8 +686,14 @@ void WebviewSubsurface::OnFrameDone(void* data,
   self->CommitPendingFrame();
 }
 
-void WebviewSubsurface::SetPopup(bool visible, const CefRect& rect) {
+void WebviewSubsurface::SetPopup(bool visible, const CefRect& logical_rect) {
   std::lock_guard<std::mutex> lock(SubsurfaceMutex());
+  auto to_surface = [this](int value) {
+    return static_cast<int>(std::lround(value * surface_scale_));
+  };
+  const CefRect rect(to_surface(logical_rect.x), to_surface(logical_rect.y),
+                     to_surface(logical_rect.width),
+                     to_surface(logical_rect.height));
   const bool moved = rect.x != popup_rect_.x || rect.y != popup_rect_.y;
   popup_visible_ = visible;
   popup_rect_ = rect;
