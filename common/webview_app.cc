@@ -6,7 +6,9 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include "include/cef_browser.h"
@@ -116,6 +118,22 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
 		}
 #endif
 
+        // Profiling: remote DevTools, opt in with WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222.
+        // Listens on localhost only; reach it with `ssh -L 9222:localhost:9222`.
+        if (const char* port = std::getenv("WEBVIEW_CEF_REMOTE_DEBUG_PORT"); port && *port)
+        {
+            command_line->AppendSwitchWithValue("remote-debugging-port", port);
+            command_line->AppendSwitchWithValue("remote-allow-origins", "*");
+        }
+
+        // Profiling: Chromium's frame-rate meter, drawn on the page, with
+        // WEBVIEW_CEF_SHOW_FPS=1. It counts frames the page renders, not
+        // frames the compositor shows.
+        if (const char* fps = std::getenv("WEBVIEW_CEF_SHOW_FPS"); fps && std::strcmp(fps, "1") == 0)
+        {
+            command_line->AppendSwitch("show-fps-counter");
+        }
+
         // General Switches
         command_line->AppendSwitchWithValue("user-agent-product", "mechanix-browser/133");
         command_line->AppendSwitchWithValue("lang", "en-US");
@@ -128,7 +146,12 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
         command_line->AppendSwitchWithValue("use-angle", "gles-egl");
         // command_line->AppendSwitchWithValue("use-gl", "egl");
         command_line->AppendSwitchWithValue("touch-events", "enabled");
+#if !defined(OS_LINUX)
+        // Not on Linux: zero-copy rasters page tiles into LINEAR shared
+        // buffers, which etnaviv (i.MX8MP) composites more slowly than its
+        // own GPU-tiled textures.
         command_line->AppendSwitch("enable-zero-copy");
+#endif
 
         // Performance & Optimization
 //         command_line->AppendSwitch("enable-low-end-device-mode");
@@ -198,6 +221,56 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
 			command_line->AppendSwitchWithValue("unsafely-treat-insecure-origin-as-secure",
                 m_strFilterDomain);
 		}
+
+        // Testing, applied last so they win over the defaults above:
+        //   WEBVIEW_CEF_ENABLE_FEATURES="A,B"   added to --enable-features
+        //   WEBVIEW_CEF_DISABLE_FEATURES="A,B"  added to --disable-features
+        //   WEBVIEW_CEF_EXTRA_SWITCHES="--a --b=c"  other switches, space
+        //   separated; --enable-features / --disable-features in it are added
+        //   to the lists too.
+        auto addFeatures = [&](const std::string& name, const std::string& features) {
+            if (features.empty())
+            {
+                return;
+            }
+            std::string current = command_line->GetSwitchValue(name);
+            command_line->AppendSwitchWithValue(name, current.empty() ? features : current + "," + features);
+        };
+        if (const char* f = std::getenv("WEBVIEW_CEF_ENABLE_FEATURES"))
+        {
+            addFeatures("enable-features", f);
+        }
+        if (const char* f = std::getenv("WEBVIEW_CEF_DISABLE_FEATURES"))
+        {
+            addFeatures("disable-features", f);
+        }
+        if (const char* extra = std::getenv("WEBVIEW_CEF_EXTRA_SWITCHES"))
+        {
+            std::istringstream words(extra);
+            std::string word;
+            while (words >> word)
+            {
+                const size_t start = word.find_first_not_of('-');
+                if (start == std::string::npos)
+                {
+                    continue;
+                }
+                const size_t eq = word.find('=', start);
+                const std::string name = word.substr(start, eq == std::string::npos ? std::string::npos : eq - start);
+                if (eq == std::string::npos)
+                {
+                    command_line->AppendSwitch(name);
+                }
+                else if (name == "enable-features" || name == "disable-features")
+                {
+                    addFeatures(name, word.substr(eq + 1));
+                }
+                else
+                {
+                    command_line->AppendSwitchWithValue(name, word.substr(eq + 1));
+                }
+            }
+        }
     }
 
 #ifdef __APPLE__
