@@ -284,7 +284,23 @@ Ensure the target eLinux system has the following libraries installed:
 
 1. Ensure your eLinux toolchain is correctly configured.
 2. Use the `flutter-elinux` SDK to build your application.
-3. The plugin will automatically use the `elinux/` port which implements an efficient pixel buffer rendering pipeline.
+3. The plugin will automatically use the `elinux/` port.
+
+#### Rendering on Wayland
+
+With the [Mecha embedder](https://github.com/mecha-org/flutter-embedded-linux), pages are presented on a Wayland subsurface below Flutter's surface, straight from CEF's GPU buffers (DMA-BUF), damaged only where the page changed. Other embedders fall back to a Flutter texture. The page follows the compositor's scale, fractional ones included (e.g. 2.75).
+
+On Linux arm64 the build downloads a patched CEF that makes off-screen rendering fast enough to scroll at 2x; see [`third/cef-patches`](third/cef-patches/README.md).
+
+#### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `PERFORMANCE_MODE=0` / `1` | Performance mode renders pages at 1x while the UI stays at the display scale: softer page text, about 60 fps instead of about 40 on Comet. On by default in eLinux builds (CMake option `WEBVIEW_CEF_PERFORMANCE_MODE`). |
+| `WEBVIEW_CEF_MAX_RENDER_SCALE=<n>` | Caps the page render scale (default 2, or 1 in performance mode); `0` removes the cap. Overrides `PERFORMANCE_MODE`. |
+| `WEBVIEW_CEF_SUBSURFACE=0` | Uses the Flutter texture instead of the subsurface. |
+| `WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222` | Opens DevTools on localhost (`ssh -L 9222:localhost:9222`). |
+| `WEBVIEW_CEF_SHOW_FPS=1` | Shows Chromium's frame-rate meter on the page (frames rendered, not frames shown). |
 
 #### TO RUN
 

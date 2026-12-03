@@ -6,6 +6,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -116,6 +117,22 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
 		}
 #endif
 
+        // Profiling: remote DevTools, opt in with WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222.
+        // Listens on localhost only; reach it with `ssh -L 9222:localhost:9222`.
+        if (const char* port = std::getenv("WEBVIEW_CEF_REMOTE_DEBUG_PORT"); port && *port)
+        {
+            command_line->AppendSwitchWithValue("remote-debugging-port", port);
+            command_line->AppendSwitchWithValue("remote-allow-origins", "*");
+        }
+
+        // Profiling: Chromium's frame-rate meter, drawn on the page, with
+        // WEBVIEW_CEF_SHOW_FPS=1. It counts frames the page renders, not
+        // frames the compositor shows.
+        if (const char* fps = std::getenv("WEBVIEW_CEF_SHOW_FPS"); fps && std::strcmp(fps, "1") == 0)
+        {
+            command_line->AppendSwitch("show-fps-counter");
+        }
+
         // General Switches
         command_line->AppendSwitchWithValue("user-agent-product", "mechanix-browser/133");
         command_line->AppendSwitchWithValue("lang", "en-US");
@@ -128,7 +145,12 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
         command_line->AppendSwitchWithValue("use-angle", "gles-egl");
         // command_line->AppendSwitchWithValue("use-gl", "egl");
         command_line->AppendSwitchWithValue("touch-events", "enabled");
+#if !defined(OS_LINUX)
+        // Not on Linux: zero-copy rasters page tiles into LINEAR shared
+        // buffers, which etnaviv (i.MX8MP) composites more slowly than its
+        // own GPU-tiled textures.
         command_line->AppendSwitch("enable-zero-copy");
+#endif
 
         // Performance & Optimization
 //         command_line->AppendSwitch("enable-low-end-device-mode");

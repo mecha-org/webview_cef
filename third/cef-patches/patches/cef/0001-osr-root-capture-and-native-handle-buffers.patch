@@ -1,0 +1,70 @@
+diff --git a/libcef/browser/osr/video_consumer_osr.cc b/libcef/browser/osr/video_consumer_osr.cc
+index 321bf9e51..1779f5c0b 100644
+--- a/libcef/browser/osr/video_consumer_osr.cc
++++ b/libcef/browser/osr/video_consumer_osr.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "cef/libcef/browser/osr/video_consumer_osr.h"
+ 
++#include <cstdlib>
++
+ #include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
+ #include "media/base/video_frame_metadata.h"
+ #include "media/capture/mojom/video_capture_buffer.mojom.h"
+@@ -27,11 +29,32 @@ class ScopedVideoFrameDone {
+ 
+ }  // namespace
+ 
++namespace {
++
++// Mechanix: CEF_OSR_<name>=0 turns off one of the off-screen rendering
++// changes below (all on by default).
++bool OsrFeatureEnabled(const char* name) {
++  const char* v = std::getenv(name);
++  return !(v && v[0] == '0' && v[1] == '\0');
++}
++
++}  // namespace
++
+ CefVideoConsumerOSR::CefVideoConsumerOSR(CefRenderWidgetHostViewOSR* view,
+                                          bool use_shared_texture)
+     : use_shared_texture_(use_shared_texture),
+       view_(view),
+       video_capturer_(view->CreateVideoCapturer()) {
++  // Capture the root compositor frame sink instead of the page's. A captured
++  // surface is never merged into its embedder's render pass, so capturing the
++  // page made viz draw it twice per frame; capturing the root lets it merge.
++  // Disable with CEF_OSR_CAPTURE_ROOT=0.
++  if (OsrFeatureEnabled("CEF_OSR_CAPTURE_ROOT") &&
++      view->GetRootFrameSinkId().is_valid()) {
++    video_capturer_->ChangeTarget(
++        viz::VideoCaptureTarget(view->GetRootFrameSinkId()),
++        /*sub_capture_target_version=*/0);
++  }
+   video_capturer_->SetFormat(media::PIXEL_FORMAT_ARGB);
+   video_capturer_->SetAnimationFpsLockIn(false, 0.0);
+ 
+@@ -48,11 +71,19 @@ CefVideoConsumerOSR::~CefVideoConsumerOSR() = default;
+ 
+ void CefVideoConsumerOSR::SetActive(bool active) {
+   if (active) {
++    // Shared textures use GPU-only buffers exported as native handles (dmabuf)
++    // where possible: no CPU mapping is needed, so the allocator may pick the
++    // GPU's own tiled layout, and frames are delivered without waiting for the
++    // GPU. Disable with CEF_OSR_NATIVE_HANDLE=0 (CPU-mappable, LINEAR).
++    static const bool native_handle =
++        OsrFeatureEnabled("CEF_OSR_NATIVE_HANDLE");
+     video_capturer_->Start(
+-        this,
+-        use_shared_texture_
+-            ? viz::mojom::BufferFormatPreference::kPreferMappableSharedImage
+-            : viz::mojom::BufferFormatPreference::kDefault);
++        this, !use_shared_texture_
++                  ? viz::mojom::BufferFormatPreference::kDefault
++              : native_handle ? viz::mojom::BufferFormatPreference::
++                                    kPreferSharedImageWithNativeHandle
++                              : viz::mojom::BufferFormatPreference::
++                                    kPreferMappableSharedImage);
+   } else {
+     video_capturer_->Stop();
+   }

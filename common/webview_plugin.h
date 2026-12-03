@@ -17,8 +17,15 @@ namespace webview_cef {
 #if defined(OS_LINUX)
         // Linux accelerated frames expose DMA-BUF plane metadata instead of a
         // single shared handle. The data is valid only during the callback.
+        virtual void onAcceleratedFrame(const CefAcceleratedPaintInfo &info, const CefRenderHandler::RectList &dirtyRects, int width, int height) {}
         virtual void onAcceleratedFrame(const CefAcceleratedPaintInfo &info, int width, int height) {}
+        // The browser's popup widget (e.g. an open <select> list): its frames,
+        // sized |width| x |height| pixels, belong over the view at the rect
+        // last given to onPopupChanged.
+        virtual void onAcceleratedPopupFrame(const CefAcceleratedPaintInfo &info, const CefRenderHandler::RectList &dirtyRects, int width, int height) {}
 #endif
+        // Popup shown or moved (|rect| in view DIP), or hidden.
+        virtual void onPopupChanged(bool visible, const CefRect &rect) {}
         int64_t textureId = 0;
         bool isFocused = false;
         // IME state for THIS browser (a single plugin can host several). The
@@ -81,6 +88,10 @@ namespace webview_cef {
     void doMessageLoopWork();
     void SwapBufferFromBgraToRgba(void* _dest, const void* _src, int width, int height);
     void stopCEF();
+    // Linux: drive CEF with external begin frames (the platform layer then
+    // calls WebviewPlugin::tickBeginFrame for every frame). Set once, before
+    // the first browser is created.
+    void setExternalBeginFrame(bool enabled);
 }
 
 #endif //WEBVIEW_PLUGIN_H
