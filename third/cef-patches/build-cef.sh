@@ -20,7 +20,7 @@ BUILD_ROOT="${BUILD_ROOT:-$HOME/cef-src}"
 CEF_BRANCH=7977
 CEF_COMMIT=708dc140cbc3286826a8abef89dc23a44ff9ea72
 # Release name of our build: bump the suffix whenever the patches change.
-CEF_RELEASE="${CEF_RELEASE:-152.0.6-mecha.1}"
+CEF_RELEASE="${CEF_RELEASE:-152.0.6-mecha.2}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LOGS="$BUILD_ROOT/logs"
 CEF_SRC="$BUILD_ROOT/chromium/src/cef"

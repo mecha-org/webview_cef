@@ -6,9 +6,9 @@
 # off-screen rendering patches in third/cef-patches, published as a GitHub
 # release. Its download is checked against CEF_MECHA_SHA256.
 set(CEF_CDN "https://cef-builds.spotifycdn.com")
-set(CEF_MECHA_RELEASE "152.0.6-mecha.1")
+set(CEF_MECHA_RELEASE "152.0.6-mecha.2")
 set(CEF_MECHA_URL "https://github.com/mineshp-mecha/webview_cef/releases/download/cef-${CEF_MECHA_RELEASE}")
-set(CEF_MECHA_SHA256 "75458768ad485ea834293374bdca3ad5d3ad851a233d50aac224ff44a3e4a54f")
+set(CEF_MECHA_SHA256 "a2c7c1b235aa9a327a718e4d2af368ff6c11eef61c80c21f529d102911181082")
 set(cef_prebuilt_sha256 "")
 # set(CEF_VERSION "133.4.8+g99a2ab1+chromium-133.0.6943.142")
 set(CEF_VERSION "152.0.6+g708dc14+chromium-152.0.7977.83")
