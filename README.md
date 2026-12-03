@@ -300,6 +300,7 @@ On Linux arm64 the build downloads a patched CEF that makes off-screen rendering
 | `WEBVIEW_CEF_MAX_RENDER_SCALE=<n>` | Caps the page render scale (default 2, or 1 in performance mode); `0` removes the cap. Overrides `PERFORMANCE_MODE`. |
 | `WEBVIEW_CEF_SUBSURFACE=0` | Uses the Flutter texture instead of the subsurface. |
 | `WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222` | Opens DevTools on localhost (`ssh -L 9222:localhost:9222`). |
+| `WEBVIEW_CEF_SHOW_FPS=1` | Shows Chromium's frame-rate meter on the page (frames rendered, not frames shown). |
 
 #### TO RUN
 

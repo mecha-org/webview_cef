@@ -6,6 +6,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -122,6 +123,14 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
         {
             command_line->AppendSwitchWithValue("remote-debugging-port", port);
             command_line->AppendSwitchWithValue("remote-allow-origins", "*");
+        }
+
+        // Profiling: Chromium's frame-rate meter, drawn on the page, with
+        // WEBVIEW_CEF_SHOW_FPS=1. It counts frames the page renders, not
+        // frames the compositor shows.
+        if (const char* fps = std::getenv("WEBVIEW_CEF_SHOW_FPS"); fps && std::strcmp(fps, "1") == 0)
+        {
+            command_line->AppendSwitch("show-fps-counter");
         }
 
         // General Switches
