@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include "include/cef_browser.h"
@@ -220,6 +221,56 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
 			command_line->AppendSwitchWithValue("unsafely-treat-insecure-origin-as-secure",
                 m_strFilterDomain);
 		}
+
+        // Testing, applied last so they win over the defaults above:
+        //   WEBVIEW_CEF_ENABLE_FEATURES="A,B"   added to --enable-features
+        //   WEBVIEW_CEF_DISABLE_FEATURES="A,B"  added to --disable-features
+        //   WEBVIEW_CEF_EXTRA_SWITCHES="--a --b=c"  other switches, space
+        //   separated; --enable-features / --disable-features in it are added
+        //   to the lists too.
+        auto addFeatures = [&](const std::string& name, const std::string& features) {
+            if (features.empty())
+            {
+                return;
+            }
+            std::string current = command_line->GetSwitchValue(name);
+            command_line->AppendSwitchWithValue(name, current.empty() ? features : current + "," + features);
+        };
+        if (const char* f = std::getenv("WEBVIEW_CEF_ENABLE_FEATURES"))
+        {
+            addFeatures("enable-features", f);
+        }
+        if (const char* f = std::getenv("WEBVIEW_CEF_DISABLE_FEATURES"))
+        {
+            addFeatures("disable-features", f);
+        }
+        if (const char* extra = std::getenv("WEBVIEW_CEF_EXTRA_SWITCHES"))
+        {
+            std::istringstream words(extra);
+            std::string word;
+            while (words >> word)
+            {
+                const size_t start = word.find_first_not_of('-');
+                if (start == std::string::npos)
+                {
+                    continue;
+                }
+                const size_t eq = word.find('=', start);
+                const std::string name = word.substr(start, eq == std::string::npos ? std::string::npos : eq - start);
+                if (eq == std::string::npos)
+                {
+                    command_line->AppendSwitch(name);
+                }
+                else if (name == "enable-features" || name == "disable-features")
+                {
+                    addFeatures(name, word.substr(eq + 1));
+                }
+                else
+                {
+                    command_line->AppendSwitchWithValue(name, word.substr(eq + 1));
+                }
+            }
+        }
     }
 
 #ifdef __APPLE__

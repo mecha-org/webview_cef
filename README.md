@@ -290,17 +290,27 @@ Ensure the target eLinux system has the following libraries installed:
 
 With the [Mecha embedder](https://github.com/mecha-org/flutter-embedded-linux), pages are presented on a Wayland subsurface below Flutter's surface, straight from CEF's GPU buffers (DMA-BUF), damaged only where the page changed. Other embedders fall back to a Flutter texture. The page follows the compositor's scale, fractional ones included (e.g. 2.75).
 
-On Linux arm64 the build downloads a patched CEF that makes off-screen rendering fast enough to scroll at 2x; see [`third/cef-patches`](third/cef-patches/README.md).
+On Linux arm64 the build downloads a patched CEF (`152.0.6-mecha.2`) that draws each page frame straight into the buffer the subsurface shows, with no extra copy. On Comet at display scale 2.75 it scrolls at about 46 fps with the page at full sharpness, or about 57 fps with the page rendered at 2.57x (`WEBVIEW_CEF_MAX_RENDER_SCALE=2.57`). See [`third/cef-patches`](third/cef-patches/README.md), including the `CEF_OSR_*` variables that turn each patch off.
 
 #### Environment variables
 
 | Variable | Effect |
 |---|---|
-| `PERFORMANCE_MODE=0` / `1` | Performance mode renders pages at 1x while the UI stays at the display scale: softer page text, about 60 fps instead of about 40 on Comet. On by default in eLinux builds (CMake option `WEBVIEW_CEF_PERFORMANCE_MODE`). |
+| `PERFORMANCE_MODE=0` / `1` | Performance mode renders pages at 1x while the UI stays at the display scale: softer page text, about 60 fps on Comet. On by default in eLinux builds (CMake option `WEBVIEW_CEF_PERFORMANCE_MODE`). |
 | `WEBVIEW_CEF_MAX_RENDER_SCALE=<n>` | Caps the page render scale (default 2, or 1 in performance mode); `0` removes the cap. Overrides `PERFORMANCE_MODE`. |
 | `WEBVIEW_CEF_SUBSURFACE=0` | Uses the Flutter texture instead of the subsurface. |
 | `WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222` | Opens DevTools on localhost (`ssh -L 9222:localhost:9222`). |
 | `WEBVIEW_CEF_SHOW_FPS=1` | Shows Chromium's frame-rate meter on the page (frames rendered, not frames shown). |
+| `WEBVIEW_CEF_ENABLE_FEATURES=A,B` / `WEBVIEW_CEF_DISABLE_FEATURES=A,B` | Adds Chromium features to the plugin's enabled / disabled lists. |
+| `WEBVIEW_CEF_EXTRA_SWITCHES="--a --b=c"` | Adds Chromium switches, separated by spaces. `--enable-features` / `--disable-features` given here are added to the lists too. |
+
+The feature and switch variables are for testing: they are applied after the plugin's own settings, so they override them. For example, to send audio to a silent fake output (for a device without speakers):
+
+```sh
+WEBVIEW_CEF_EXTRA_SWITCHES="--disable-audio-output" ./mechanix_browser -b .
+```
+
+To use DevTools on a device, start with `WEBVIEW_CEF_REMOTE_DEBUG_PORT=9222`, run `ssh -L 9222:localhost:9222 <device>` on your computer, then add `localhost:9222` in Chrome's `chrome://inspect`.
 
 #### TO RUN
 
