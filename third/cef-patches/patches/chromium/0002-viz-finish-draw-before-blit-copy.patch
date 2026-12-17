@@ -1,0 +1,33 @@
+diff --git a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+index d8485e68ef..66e3d43a04 100644
+--- a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
++++ b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h"
+ 
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -1666,6 +1667,20 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutput(
+     return;
+   }
+ 
++  // Mechanix (CEF off-screen rendering on etnaviv): finish the frame's draw on
++  // the GPU before recording the copy into the capture buffer. Measured on
++  // i.MX8MP/GC7000: the GPU stays ~99% busy instead of ~89% (44-45 fps
++  // instead of 40-41 at 1080x1168). Only for blit copies (video capture);
++  // disable with CEF_OSR_SPLIT_COPY=0.
++  static const bool finish_before_copy = [] {
++    const char* v = std::getenv("CEF_OSR_SPLIT_COPY");
++    return !(v && v[0] == '0' && v[1] == '\0');
++  }();
++  if (finish_before_copy && request->has_blit_request() && gr_context()) {
++    TRACE_EVENT0("viz", "FinishDrawBeforeBlitCopy");
++    gr_context()->flushAndSubmit(GrSyncCpu::kYes);
++  }
++
+   bool from_framebuffer = mailbox.IsZero();
+   DCHECK(scoped_output_device_paint_ || !from_framebuffer);
+ 

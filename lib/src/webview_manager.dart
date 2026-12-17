@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:webview_cef/src/webview_inject_user_script.dart';
 
 import 'webview.dart';
+import 'webview_intent.dart';
 import 'webview_permission.dart';
 
 class WebviewManager extends ValueNotifier<bool> {
@@ -112,6 +113,32 @@ class WebviewManager extends ValueNotifier<bool> {
             ?.listener
             ?.onUrlChanged
             ?.call(call.arguments["url"] as String);
+        return;
+      case 'faviconUrlChanged':
+        int browserId = call.arguments['browserId'] as int;
+        _webViews[browserId]?.listener?.onFaviconUrlChanged?.call(
+            (call.arguments['iconUrls'] as List? ?? const [])
+                .whereType<String>()
+                .toList());
+        return;
+      case 'onIntentNavigation':
+        int browserId = call.arguments['browserId'] as int;
+        WebViewController? controller = _webViews[browserId];
+        if (controller == null) {
+          return;
+        }
+        final request = WebviewIntentRequest(
+          url: call.arguments['url'] as String? ?? '',
+          package: call.arguments['package'] as String? ?? '',
+          fallbackUrl: call.arguments['fallbackUrl'] as String? ?? '',
+          userGesture: call.arguments['userGesture'] as bool? ?? false,
+        );
+        final onIntent = controller.listener?.onIntentNavigation;
+        if (onIntent != null) {
+          onIntent(controller, request);
+        } else if (request.fallbackUrl.isNotEmpty) {
+          await controller.loadUrl(request.fallbackUrl);
+        }
         return;
       case "titleChanged":
         int browserId = call.arguments["browserId"] as int;

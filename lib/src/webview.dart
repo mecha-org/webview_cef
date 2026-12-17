@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'webview_events_listener.dart';
+import 'webview_image.dart';
 import 'webview_javascript.dart';
 import 'webview_manager.dart';
+import 'webview_subsurface.dart';
 import 'webview_textinput.dart';
 import 'webview_tooltip.dart';
 import 'webview_touch_selection.dart';
@@ -57,6 +60,13 @@ class WebViewController extends ValueNotifier<bool> {
   late int _browserId;
   late int _textureId;
   int get textureId => _textureId;
+
+  // Frames go to a native Wayland subsurface below Flutter (eLinux on Wayland,
+  // unless WEBVIEW_CEF_SUBSURFACE=0); the widget then paints a hole, not a
+  // Texture.
+  bool _subsurface = false;
+  late final SubsurfaceHoleGroup _holeGroup =
+      SubsurfaceHoleGroup(_setSubsurfaceRect);
   final Map<String, JavascriptChannel> _javascriptChannels =
       <String, JavascriptChannel>{};
   Map<String, JavascriptChannel> get javascriptChannels => _javascriptChannels;
@@ -96,6 +106,12 @@ class WebViewController extends ValueNotifier<bool> {
       List args = await _pluginChannel.invokeMethod('create', [url, isPrivate]);
       _browserId = args[0] as int;
       _textureId = args[1] as int;
+      if (Platform.isLinux) {
+        _subsurface = await _pluginChannel
+                .invokeMethod<bool>('subsurfaceEnabled', [_textureId])
+                .catchError((_) => false) ??
+            false;
+      }
       WebviewManager().onBrowserCreated(_index, _browserId);
       await Future.delayed(const Duration(milliseconds: 50));
       _webviewWidget = WebView(this);
@@ -216,6 +232,19 @@ class WebViewController extends ValueNotifier<bool> {
     }
     assert(value);
     return _pluginChannel.invokeMethod('reload', _browserId);
+  }
+
+  /// Shows this tab's pages as on a desktop computer ("desktop site"), or,
+  /// with false, as on a phone (the default), then loads the page again.
+  ///
+  /// It sends desktop Chrome's user agent instead of the default mobile one
+  /// and lasts across navigations in this tab.
+  Future<void> setDesktopMode(bool desktop) async {
+    if (_isDisposed) {
+      return;
+    }
+    assert(value);
+    return _pluginChannel.invokeMethod('setDesktopMode', [_browserId, desktop]);
   }
 
   Future<void> wasHidden(bool hidden) async {
@@ -349,6 +378,37 @@ class WebViewController extends ValueNotifier<bool> {
         .invokeMethod('evaluateJavascript', [_browserId, code]);
   }
 
+  /// Downloads the image at [url] through this browser (its network stack
+  /// and cache) and returns it as PNG, or null when it couldn't be downloaded
+  /// or decoded.
+  ///
+  /// [isFavicon] sends and stores no cookies, and picks the right frame of an
+  /// `.ico`. Versions larger than [maxSize] logical pixels are dropped; when
+  /// none is small enough, the smallest is scaled down to it (0: no limit).
+  /// The result is the version closest to [scale], e.g. the display's device
+  /// pixel ratio.
+  Future<WebviewImage?> downloadImage(
+    String url, {
+    bool isFavicon = false,
+    int maxSize = 0,
+    double scale = 1.0,
+  }) async {
+    if (_isDisposed || !value) {
+      return null;
+    }
+    final result = await _pluginChannel.invokeMethod<Map>(
+        'downloadImage', [_browserId, url, isFavicon, maxSize, scale]);
+    final png = result?['png'];
+    if (png is! Uint8List || png.isEmpty) {
+      return null;
+    }
+    return WebviewImage(
+      png: png,
+      width: result?['width'] as int? ?? 0,
+      height: result?['height'] as int? ?? 0,
+    );
+  }
+
   Future<void> continueDownload(int downloadId, String downloadPath,
       {bool showDialog = false}) async {
     if (_isDisposed) return;
@@ -427,6 +487,30 @@ class WebViewController extends ValueNotifier<bool> {
     assert(value);
     return _pluginChannel.invokeMethod('sendTouchEvent',
         [_browserId, type, touchId, position.dx, position.dy, modifiers]);
+  }
+
+  Widget _buildSurface() {
+    if (!_subsurface) {
+      return Texture(textureId: _textureId);
+    }
+    return WebviewSurfaceHole(group: _holeGroup);
+  }
+
+  void _setSubsurfaceRect(Rect rect, bool visible) {
+    if (_isDisposed) {
+      return;
+    }
+    unawaited(_pluginChannel.invokeMethod('setSubsurfaceRect', [
+      _textureId,
+      rect.left,
+      rect.top,
+      rect.width,
+      rect.height,
+      visible,
+      // Lets the plugin convert logical pixels to Wayland surface
+      // coordinates when Flutter's scale differs from the display's.
+      ui.PlatformDispatcher.instance.views.first.devicePixelRatio,
+    ]));
   }
 
   /// Sets the surface size to the provided [size].
@@ -1023,7 +1107,7 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
           child: MouseRegion(
             cursor: _mouseType,
             child: Builder(builder: (context) {
-              return Texture(textureId: _controller._textureId);
+              return _controller._buildSurface();
             }),
           ),
         ),
@@ -1063,6 +1147,17 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // The embedder may learn the output scale only after the first frame; the
+    // logical size stays the same then, so SizeChangedLayoutNotifier misses it.
+    final dpi = MediaQuery.devicePixelRatioOf(context);
+    if (_lastReportedDpi != null && _lastReportedDpi != dpi) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _reportSurfaceSize(context);
+        }
+      });
+    }
+
     // The compositor shrinks the window while the keyboard is open, but the
     // app keeps the webview at full height, so the keyboard covers its
     // bottom. Re-check the focused field whenever the window size changes.
@@ -1126,7 +1221,7 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
   }
 
   void _reportSurfaceSize(BuildContext context) async {
-    double dpi = MediaQuery.of(context).devicePixelRatio;
+    double dpi = MediaQuery.devicePixelRatioOf(context);
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
     if (box != null) {
       final size = Size(box.size.width, box.size.height);
@@ -1157,7 +1252,7 @@ class StaticWebView extends StatelessWidget {
         if (!initialized) {
           return controller.loadingWidget;
         }
-        return Texture(textureId: controller.textureId);
+        return controller._buildSurface();
       },
     );
   }

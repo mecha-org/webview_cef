@@ -1,8 +1,14 @@
 import 'package:webview_cef/src/webview.dart';
+import 'package:webview_cef/src/webview_intent.dart';
 import 'package:webview_cef/src/webview_permission.dart';
 
 typedef TitleChangeCb = void Function(String title);
 typedef UrlChangeCb = void Function(String url);
+
+/// The page's icon URLs changed: its `<link rel=icon>` entries in document
+/// order, or the site's `/favicon.ico` when it declares none. Fetch one with
+/// [WebViewController.downloadImage].
+typedef FaviconUrlChangeCb = void Function(List<String> iconUrls);
 /* Log severity levels. from CEF include/internal/cef_types.h
   0:default logging (currently info logging)
   1:verbose logging or debug logging
@@ -66,9 +72,18 @@ typedef OnPermissionDismissedCb = void Function(
   bool isMedia,
 );
 
+/// A page navigated to an Android `intent:` URL. Open the app, or load
+/// [WebviewIntentRequest.fallbackUrl] to stay on the web. Without this
+/// callback the fallback page is loaded.
+typedef OnIntentNavigationCb = void Function(
+  WebViewController controller,
+  WebviewIntentRequest request,
+);
+
 class WebviewEventsListener {
   TitleChangeCb? onTitleChanged;
   UrlChangeCb? onUrlChanged;
+  FaviconUrlChangeCb? onFaviconUrlChanged;
   OnConsoleMessage? onConsoleMessage;
   LoadStartCb? onLoadStart;
   LoadStopCb? onLoadEnd;
@@ -77,10 +92,12 @@ class WebviewEventsListener {
   OnDownloadUpdatedCb? onDownloadUpdated;
   OnPermissionRequestCb? onPermissionRequest;
   OnPermissionDismissedCb? onPermissionDismissed;
+  OnIntentNavigationCb? onIntentNavigation;
 
   WebviewEventsListener({
     this.onTitleChanged,
     this.onUrlChanged,
+    this.onFaviconUrlChanged,
     this.onConsoleMessage,
     this.onLoadStart,
     this.onLoadEnd,
@@ -89,5 +106,6 @@ class WebviewEventsListener {
     this.onDownloadUpdated,
     this.onPermissionRequest,
     this.onPermissionDismissed,
+    this.onIntentNavigation,
   });
 }

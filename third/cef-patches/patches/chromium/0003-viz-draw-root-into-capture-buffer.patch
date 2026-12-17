@@ -1,0 +1,548 @@
+diff --git a/components/viz/service/display/direct_renderer.h b/components/viz/service/display/direct_renderer.h
+--- a/components/viz/service/display/direct_renderer.h
++++ b/components/viz/service/display/direct_renderer.h
+@@ -150,6 +150,11 @@ class VIZ_SERVICE_EXPORT DirectRenderer {
+     gfx::AxisTransform2d target_to_device_transform;
+ 
+     OverlayProcessorInterface::CandidateList overlay_list;
++
++    // Mechanix: the root render pass is painted straight into the
++    // destination of its only copy request (see
++    // CanDrawRootIntoCopyDestination()) instead of the output surface.
++    bool root_drawn_into_copy_destination = false;
+   };
+ 
+   void SetCurrentFrameForTesting(const DrawingFrame& frame);
+@@ -335,6 +340,12 @@ class VIZ_SERVICE_EXPORT DirectRenderer {
+         .ToSkColorSpace(CurrentFrameSDRWhiteLevel());
+   }
+ 
++  // Mechanix (CEF off-screen rendering): whether |root| can be painted
++  // straight into the destination of its only copy request, which then needs
++  // no copy. Such frames, and the first frame after them, are drawn in full.
++  virtual bool CanDrawRootIntoCopyDestination(
++      const AggregatedRenderPass& root) const;
++
+   gfx::ColorSpace RenderPassColorSpace(
+       const AggregatedRenderPass* render_pass) const;
+ 
+@@ -435,6 +446,10 @@ class VIZ_SERVICE_EXPORT DirectRenderer {
+ 
+   bool next_frame_needs_full_frame_redraw_ = false;
+ 
++  // Mechanix: whether the last frame drew its root into a copy destination,
++  // leaving the output surface without that frame.
++  bool last_root_drawn_into_copy_destination_ = false;
++
+   // Cached values given to Reshape(). The `reshape_params_` is optional
+   // to prevent use of uninitialized values. The size in these parameters
+   // may be larger than the `device_viewport_size_` that users see.
+diff --git a/components/viz/service/display/direct_renderer.cc b/components/viz/service/display/direct_renderer.cc
+--- a/components/viz/service/display/direct_renderer.cc
++++ b/components/viz/service/display/direct_renderer.cc
+@@ -394,6 +394,18 @@ void DirectRenderer::DrawFrame(
+ #endif
+   }
+ 
++  // Mechanix: a root painted into its copy destination is drawn in full (the
++  // destination holds no earlier frame), and so is the next frame painted to
++  // the output surface, which missed this one.
++  current_frame()->root_drawn_into_copy_destination =
++      CanDrawRootIntoCopyDestination(*root_render_pass);
++  if (current_frame()->root_drawn_into_copy_destination ||
++      last_root_drawn_into_copy_destination_) {
++    needs_full_frame_redraw = true;
++  }
++  last_root_drawn_into_copy_destination_ =
++      current_frame()->root_drawn_into_copy_destination;
++
+ #if BUILDFLAG(IS_WIN)
+   // For delegated compositing the root pass is preserved, but not rendered.
+   // If a previous frame fell out of delegated compositing we want to make
+@@ -603,6 +615,11 @@ void DirectRenderer::FlushPolygons(
+   DCHECK(poly_list->empty());
+ }
+ 
++bool DirectRenderer::CanDrawRootIntoCopyDestination(
++    const AggregatedRenderPass& root) const {
++  return false;
++}
++
+ void DirectRenderer::DrawRenderPassAndExecuteCopyRequests(
+     AggregatedRenderPass* render_pass,
+     const TrackedElementRects& tracked_element_rects) {
+diff --git a/components/viz/service/display/skia_output_surface.h b/components/viz/service/display/skia_output_surface.h
+--- a/components/viz/service/display/skia_output_surface.h
++++ b/components/viz/service/display/skia_output_surface.h
+@@ -150,6 +150,28 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurface : public OutputSurface,
+                           std::unique_ptr<CopyOutputRequest> request,
+                           const gpu::Mailbox& mailbox) = 0;
+ 
++  // Mechanix (CEF off-screen rendering): the root render pass can be painted
++  // straight into the shared image a copy request would copy it to, which
++  // then needs no copy.
++  //
++  // Whether BeginPaintCopyDestination() is supported.
++  virtual bool SupportsPaintCopyDestination() const;
++  // Begins painting the root render pass into |mailbox|, a copy request's
++  // destination, once |sync_token| has passed. EndPaint() finishes it like a
++  // render pass.
++  virtual SkCanvas* BeginPaintCopyDestination(
++      const gpu::Mailbox& mailbox,
++      const gfx::Size& size,
++      SharedImageFormat format,
++      RenderPassAlphaType alpha_type,
++      const gfx::ColorSpace& color_space,
++      const gpu::SyncToken& sync_token);
++  // Sends |request| the result a copy into its destination would have sent,
++  // once the paint begun by BeginPaintCopyDestination() is done.
++  virtual void SendCopyDestinationResult(
++      const copy_output::RenderPassGeometry& geometry,
++      std::unique_ptr<CopyOutputRequest> request);
++
+   // Schedule drawing overlays at next SwapBuffers() call. Waits on
+   // |sync_tokens| for the overlay textures to be ready before scheduling.
+   // Optionally the caller may specify |on_finished| callback to be called after
+diff --git a/components/viz/service/display/skia_output_surface.cc b/components/viz/service/display/skia_output_surface.cc
+--- a/components/viz/service/display/skia_output_surface.cc
++++ b/components/viz/service/display/skia_output_surface.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "components/viz/service/display/skia_output_surface.h"
+ 
++#include <utility>
++
++#include "components/viz/common/frame_sinks/copy_output_request.h"
++
+ namespace viz {
+ 
+ SkiaOutputSurface::SkiaOutputSurface() = default;
+@@ -14,4 +18,22 @@ SkiaOutputSurface* SkiaOutputSurface::AsSkiaOutputSurface() {
+   return this;
+ }
+ 
++bool SkiaOutputSurface::SupportsPaintCopyDestination() const {
++  return false;
++}
++
++SkCanvas* SkiaOutputSurface::BeginPaintCopyDestination(
++    const gpu::Mailbox& mailbox,
++    const gfx::Size& size,
++    SharedImageFormat format,
++    RenderPassAlphaType alpha_type,
++    const gfx::ColorSpace& color_space,
++    const gpu::SyncToken& sync_token) {
++  return nullptr;
++}
++
++void SkiaOutputSurface::SendCopyDestinationResult(
++    const copy_output::RenderPassGeometry& geometry,
++    std::unique_ptr<CopyOutputRequest> request) {}
++
+ }  // namespace viz
+diff --git a/components/viz/service/display/skia_renderer.h b/components/viz/service/display/skia_renderer.h
+--- a/components/viz/service/display/skia_renderer.h
++++ b/components/viz/service/display/skia_renderer.h
+@@ -113,6 +113,8 @@ class VIZ_SERVICE_EXPORT SkiaRenderer : public DirectRenderer {
+   void EnsureScissorTestDisabled() override;
+   void CopyDrawnRenderPass(const copy_output::RenderPassGeometry& geometry,
+                            std::unique_ptr<CopyOutputRequest> request) override;
++  bool CanDrawRootIntoCopyDestination(
++      const AggregatedRenderPass& root) const override;
+   void DidChangeVisibility() override;
+   void SetDelegatedInkPointRendererSkiaForTest(
+       std::unique_ptr<DelegatedInkPointRendererSkia> renderer) override;
+diff --git a/components/viz/service/display/skia_renderer.cc b/components/viz/service/display/skia_renderer.cc
+--- a/components/viz/service/display/skia_renderer.cc
++++ b/components/viz/service/display/skia_renderer.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
+ #include <limits>
+ #include <optional>
+ #include <string>
+@@ -38,7 +39,9 @@
+ #include "cc/paint/tone_map_util.h"
+ #include "components/viz/common/display/renderer_settings.h"
+ #include "components/viz/common/features.h"
++#include "components/viz/common/frame_sinks/blit_request.h"
+ #include "components/viz/common/frame_sinks/copy_output_request.h"
++#include "gpu/command_buffer/client/client_shared_image.h"
+ #include "components/viz/common/frame_sinks/copy_output_util.h"
+ #include "components/viz/common/quads/aggregated_render_pass.h"
+ #include "components/viz/common/quads/aggregated_render_pass_draw_quad.h"
+@@ -115,6 +118,16 @@ namespace viz {
+ 
+ namespace {
+ 
++// Mechanix: CEF_OSR_DIRECT_DRAW=0 turns off painting the root render pass
++// straight into its copy destination (on by default).
++bool DirectDrawEnabled() {
++  static const bool enabled = [] {
++    const char* value = std::getenv("CEF_OSR_DIRECT_DRAW");
++    return !(value && value[0] == '0' && value[1] == '\0');
++  }();
++  return enabled;
++}
++
+ // Feature to temporarily create a dump in the case where we try and sample from
+ // a render pass that has never been drawn to.
+ // See: crbug.com/344458294, crbug.com/345673794
+@@ -1513,7 +1526,29 @@ void SkiaRenderer::BeginDrawingRenderPass(
+   // pass buffer will be bound to the backing allocated in
+   // AllocateRenderPassResourceIfNeeded().
+   const bool is_root = render_pass == current_frame()->root_render_pass;
+-  if (is_root && !output_surface_->capabilities().renderer_allocates_images) {
++  if (is_root && current_frame()->root_drawn_into_copy_destination) {
++    // Mechanix: paint into the copy request's destination; the request is
++    // answered without a copy (see CopyDrawnRenderPass()).
++    const BlitRequest& blit = render_pass->copy_requests.front()->blit_request();
++    const auto& destination = blit.shared_image();
++    current_canvas_ = skia_output_surface_->BeginPaintCopyDestination(
++        destination->mailbox(), destination->size(), destination->format(),
++        render_pass->has_transparent_background ? RenderPassAlphaType::kPremul
++                                                : RenderPassAlphaType::kOpaque,
++        RenderPassColorSpace(render_pass), blit.sync_token());
++    if (!current_canvas_) {
++      // Draw to the output surface and copy as usual instead.
++      static bool logged = false;
++      if (!logged) {
++        logged = true;
++        LOG(WARNING) << "CEF_OSR_DIRECT_DRAW: cannot paint the destination, "
++                        "copying instead";
++      }
++      current_frame()->root_drawn_into_copy_destination = false;
++      current_canvas_ = skia_output_surface_->BeginPaintCurrentFrame();
++    }
++  } else if (is_root &&
++             !output_surface_->capabilities().renderer_allocates_images) {
+     current_canvas_ = skia_output_surface_->BeginPaintCurrentFrame();
+   } else {
+     auto iter = render_pass_backings_.find(render_pass->id);
+@@ -3509,6 +3544,53 @@ void SkiaRenderer::DrawRenderPassQuad(
+                   params);
+ }
+ 
++bool SkiaRenderer::CanDrawRootIntoCopyDestination(
++    const AggregatedRenderPass& root) const {
++  if (!DirectDrawEnabled() || root.copy_requests.size() != 1 ||
++      output_surface_->capabilities().renderer_allocates_images ||
++      !skia_output_surface_->SupportsPaintCopyDestination()) {
++    return false;
++  }
++  // Only a copy of the whole root, unscaled, into a destination of exactly
++  // its size, with nothing blended over it: anything else is copied as usual.
++  const CopyOutputRequest& request = *root.copy_requests.front();
++  const gfx::Rect& output_rect = root.output_rect;
++  if (!request.has_blit_request() ||
++      request.result_format() != CopyOutputRequest::ResultFormat::RGBA ||
++      request.is_scaled() || !output_rect.origin().IsOrigin() ||
++      (request.has_area() && !request.area().Contains(output_rect)) ||
++      (request.has_result_selection() &&
++       request.result_selection() != gfx::Rect(output_rect.size()))) {
++    return false;
++  }
++  const BlitRequest& blit = request.blit_request();
++  const auto& destination = blit.shared_image();
++  if (!destination || !blit.destination_region_offset().IsOrigin() ||
++      !blit.blend_bitmaps().empty() ||
++      destination->size() != output_rect.size()) {
++    return false;
++  }
++  // The copy would convert to the destination's format and color space;
++  // painting directly needs them to match what the root is drawn in.
++  const bool format_ok =
++      destination->format() == SinglePlaneFormat::kBGRA_8888 ||
++      destination->format() == SinglePlaneFormat::kRGBA_8888;
++  const bool color_space_ok =
++      destination->color_space() == RenderPassColorSpace(&root);
++  if (!format_ok || !color_space_ok) {
++    static bool logged = false;
++    if (!logged) {
++      logged = true;
++      LOG(WARNING) << "CEF_OSR_DIRECT_DRAW: copying instead, destination "
++                   << destination->format().ToString() << " "
++                   << destination->color_space().ToString() << " vs root "
++                   << RenderPassColorSpace(&root).ToString();
++    }
++    return false;
++  }
++  return true;
++}
++
+ void SkiaRenderer::CopyDrawnRenderPass(
+     const copy_output::RenderPassGeometry& geometry,
+     std::unique_ptr<CopyOutputRequest> request) {
+@@ -3516,9 +3598,17 @@ void SkiaRenderer::CopyDrawnRenderPass(
+   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("viz.quads"),
+                "SkiaRenderer::CopyDrawnRenderPass");
+ 
++  const auto* const render_pass = current_frame()->current_render_pass.get();
++  // Mechanix: the root was painted into the request's destination already.
++  if (render_pass == current_frame()->root_render_pass &&
++      current_frame()->root_drawn_into_copy_destination) {
++    skia_output_surface_->SendCopyDestinationResult(geometry,
++                                                    std::move(request));
++    return;
++  }
++
+   // Root framebuffer uses a zero-mailbox in SkiaOutputSurface.
+   gpu::Mailbox mailbox;
+-  const auto* const render_pass = current_frame()->current_render_pass.get();
+   AggregatedRenderPassId render_pass_id = render_pass->id;
+   auto it = render_pass_backings_.find(render_pass_id);
+   if (it != render_pass_backings_.end()) {
+diff --git a/components/viz/service/display_embedder/skia_output_surface_impl.h b/components/viz/service/display_embedder/skia_output_surface_impl.h
+--- a/components/viz/service/display_embedder/skia_output_surface_impl.h
++++ b/components/viz/service/display_embedder/skia_output_surface_impl.h
+@@ -157,6 +157,17 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
+                   const gfx::ColorSpace& color_space,
+                   std::unique_ptr<CopyOutputRequest> request,
+                   const gpu::Mailbox& mailbox) override;
++  bool SupportsPaintCopyDestination() const override;
++  SkCanvas* BeginPaintCopyDestination(
++      const gpu::Mailbox& mailbox,
++      const gfx::Size& size,
++      SharedImageFormat format,
++      RenderPassAlphaType alpha_type,
++      const gfx::ColorSpace& color_space,
++      const gpu::SyncToken& sync_token) override;
++  void SendCopyDestinationResult(
++      const copy_output::RenderPassGeometry& geometry,
++      std::unique_ptr<CopyOutputRequest> request) override;
+   void AddContextLostObserver(ContextLostObserver* observer) override;
+   void RemoveContextLostObserver(ContextLostObserver* observer) override;
+   void PreserveChildSurfaceControls() override;
+@@ -357,6 +368,9 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
+ 
+   // This holds current paint info
+   std::optional<ScopedPaint> current_paint_;
++  // Mechanix: whether |current_paint_| paints a copy destination (see
++  // BeginPaintCopyDestination()).
++  bool painting_copy_destination_ = false;
+ 
+   // The SkDDL recorder is used for overdraw feedback. It is created by
+   // BeginPaintOverdraw, and FinishPaintCurrentFrame will turn it into a SkDDL
+diff --git a/components/viz/service/display_embedder/skia_output_surface_impl.cc b/components/viz/service/display_embedder/skia_output_surface_impl.cc
+--- a/components/viz/service/display_embedder/skia_output_surface_impl.cc
++++ b/components/viz/service/display_embedder/skia_output_surface_impl.cc
+@@ -908,7 +908,17 @@ void SkiaOutputSurfaceImpl::EndPaint(
+   // we are painting a render pass. impl_on_gpu_ is released on the GPU thread
+   // by a posted task from SkiaOutputSurfaceImpl::dtor, so it is safe to use
+   // base::Unretained.
+-  if (current_paint_->mailbox().IsZero()) {
++  if (painting_copy_destination_) {
++    // Mechanix: the root render pass, painted into a copy destination.
++    painting_copy_destination_ = false;
++    auto task = base::BindOnce(
++        &SkiaOutputSurfaceImplOnGpu::FinishPaintCopyDestination,
++        base::Unretained(impl_on_gpu_.get()), current_paint_->mailbox(),
++        std::move(ddl), std::move(images_in_current_paint_),
++        std::move(on_finished), std::move(return_release_fence_cb));
++    EnqueueGpuTask(std::move(task), std::move(resource_sync_tokens_),
++                   /*make_current=*/true, /*need_framebuffer=*/false);
++  } else if (current_paint_->mailbox().IsZero()) {
+     // Draw on the root render pass.
+     auto task = base::BindOnce(
+         &SkiaOutputSurfaceImplOnGpu::FinishPaintCurrentFrame,
+@@ -1043,6 +1053,47 @@ void SkiaOutputSurfaceImpl::CopyOutput(
+                  /*make_current=*/true, /*need_framebuffer=*/mailbox.IsZero());
+ }
+ 
++bool SkiaOutputSurfaceImpl::SupportsPaintCopyDestination() const {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  return !graphite_recorder_;
++}
++
++SkCanvas* SkiaOutputSurfaceImpl::BeginPaintCopyDestination(
++    const gpu::Mailbox& mailbox,
++    const gfx::Size& size,
++    SharedImageFormat format,
++    RenderPassAlphaType alpha_type,
++    const gfx::ColorSpace& color_space,
++    const gpu::SyncToken& sync_token) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CHECK(SupportsPaintCopyDestination());
++  SkCanvas* canvas = BeginPaintRenderPass(
++      AggregatedRenderPassId(), size, format, alpha_type,
++      skgpu::Mipmapped::kNo, /*scanout_dcomp_surface=*/false, color_space,
++      /*is_overlay=*/false, mailbox);
++  if (!canvas) {
++    return nullptr;
++  }
++  painting_copy_destination_ = true;
++  // The capturer may still be using the destination; wait for it before the
++  // paint is played back.
++  if (sync_token.HasData()) {
++    resource_sync_tokens_.push_back(sync_token);
++  }
++  return canvas;
++}
++
++void SkiaOutputSurfaceImpl::SendCopyDestinationResult(
++    const copy_output::RenderPassGeometry& geometry,
++    std::unique_ptr<CopyOutputRequest> request) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  auto task = base::BindOnce(
++      &SkiaOutputSurfaceImplOnGpu::SendCopyDestinationResult,
++      base::Unretained(impl_on_gpu_.get()), geometry, std::move(request));
++  EnqueueGpuTask(std::move(task), {}, /*make_current=*/true,
++                 /*need_framebuffer=*/false);
++}
++
+ void SkiaOutputSurfaceImpl::ScheduleOverlays(
+     OverlayList overlays,
+     std::vector<gpu::SyncToken> sync_tokens) {
+diff --git a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h
+--- a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h
++++ b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h
+@@ -197,6 +197,18 @@ class SkiaOutputSurfaceImplOnGpu
+                   std::unique_ptr<CopyOutputRequest> request,
+                   const gpu::Mailbox& mailbox,
+                   ReleaseCallback blit_release_callback);
++  // Mechanix (CEF off-screen rendering): plays the root render pass |ddl|
++  // into |mailbox|, the destination of the frame's copy request, then
++  // SendCopyDestinationResult() answers the request without a copy.
++  void FinishPaintCopyDestination(
++      const gpu::Mailbox& mailbox,
++      sk_sp<GrDeferredDisplayList> ddl,
++      std::vector<raw_ptr<ImageContextImpl, VectorExperimental>> image_contexts,
++      base::OnceClosure on_finished,
++      base::OnceCallback<void(gfx::GpuFenceHandle)> return_release_fence_cb);
++  void SendCopyDestinationResult(
++      const copy_output::RenderPassGeometry& geometry,
++      std::unique_ptr<CopyOutputRequest> request);
+ 
+   void BeginAccessImages(
+       const std::vector<raw_ptr<ImageContextImpl, VectorExperimental>>&
+@@ -588,6 +600,9 @@ class SkiaOutputSurfaceImplOnGpu
+   std::vector<sk_sp<GrDeferredDisplayList>> destroy_after_swap_;
+ 
+   bool draw_render_pass_failed_ = false;
++  // Mechanix: the copy destination FinishPaintCopyDestination() last painted;
++  // SendCopyDestinationResult() answers only a request for that one.
++  gpu::Mailbox painted_copy_destination_;
+ 
+   bool waiting_for_full_damage_ = false;
+ 
+diff --git a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+--- a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
++++ b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+@@ -1845,6 +1845,115 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutput(
+   ScheduleCheckReadbackCompletion();
+ }
+ 
++void SkiaOutputSurfaceImplOnGpu::FinishPaintCopyDestination(
++    const gpu::Mailbox& mailbox,
++    sk_sp<GrDeferredDisplayList> ddl,
++    std::vector<raw_ptr<ImageContextImpl, VectorExperimental>> image_contexts,
++    base::OnceClosure on_finished,
++    base::OnceCallback<void(gfx::GpuFenceHandle)> return_release_fence_cb) {
++  TRACE_EVENT0("viz", "SkiaOutputSurfaceImplOnGpu::FinishPaintCopyDestination");
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  painted_copy_destination_ = gpu::Mailbox();
++
++  if (context_is_lost_) {
++    return;
++  }
++  if (!ddl) {
++    MarkContextLost(CONTEXT_LOST_UNKNOWN);
++    return;
++  }
++
++  // Opened like CopyOutputRGBAInTexture() opens a blit destination.
++  auto representation = dependency_->GetSharedImageManager()->ProduceSkia(
++      mailbox, context_state_->memory_type_tracker(), context_state_,
++      /*required_usages=*/{gpu::SHARED_IMAGE_USAGE_DISPLAY_WRITE});
++  if (!representation) {
++    DLOG(ERROR) << "FinishPaintCopyDestination: no Skia representation";
++    return;
++  }
++
++  std::vector<GrBackendSemaphore> begin_semaphores;
++  std::vector<GrBackendSemaphore> end_semaphores;
++  auto scoped_write = representation->BeginScopedWriteAccess(
++      ddl->characterization().sampleCount(),
++      ddl->characterization().surfaceProps(), &begin_semaphores,
++      &end_semaphores,
++      gpu::SharedImageRepresentation::AllowUnclearedAccess::kYes);
++  if (!scoped_write) {
++    DLOG(ERROR) << "FinishPaintCopyDestination: no write access";
++    return;
++  }
++  SkSurface* surface = scoped_write->surface();
++
++  std::optional<gpu::raster::GrShaderCache::ScopedCacheUse> cache_use;
++  if (dependency_->GetGrShaderCache()) {
++    cache_use.emplace(dependency_->GetGrShaderCache(),
++                      gpu::kDisplayCompositorClientId);
++  }
++
++  promise_image_access_helper_.BeginAccess(std::move(image_contexts),
++                                           &begin_semaphores, &end_semaphores);
++  if (!begin_semaphores.empty()) {
++    auto result =
++        surface->wait(begin_semaphores.size(), begin_semaphores.data(),
++                      /*deleteSemaphoresAfterWait=*/false);
++    DCHECK(result);
++  }
++  if (!skgpu::ganesh::DrawDDL(surface, ddl)) {
++    LOG(ERROR) << "FinishPaintCopyDestination: the paint does not fit the "
++                  "destination";
++    return;
++  }
++  representation->SetCleared();
++  destroy_after_swap_.emplace_back(std::move(ddl));
++
++  GrFlushInfo flush_info = {
++      .fNumSemaphores = end_semaphores.size(),
++      .fSignalSemaphores = end_semaphores.data(),
++  };
++  gpu::AddVulkanCleanupTaskForSkiaFlush(vulkan_context_provider_, &flush_info);
++  if (on_finished) {
++    gpu::AddCleanupTaskForSkiaFlush(std::move(on_finished), &flush_info);
++  }
++  gl::ScopedProgressReporter scoped_process_reporter(
++      context_state_->progress_reporter());
++  gr_context()->flush(surface, {});
++  scoped_write->ApplyBackendSurfaceEndState();
++  auto result = gr_context()->flush(surface, flush_info, nullptr);
++  if (result != GrSemaphoresSubmitted::kYes &&
++      !(begin_semaphores.empty() && end_semaphores.empty())) {
++    FailedSkiaFlush("FinishPaintCopyDestination flush failed");
++    return;
++  }
++  if (!end_semaphores.empty() && !gr_context()->submit()) {
++    DLOG(ERROR) << "FinishPaintCopyDestination: submit failed";
++    return;
++  }
++  if (!return_release_fence_cb.is_null()) {
++    std::move(return_release_fence_cb)
++        .Run(context_state_->IsUsingGL() ? CreateReleaseFenceForGL()
++                                         : gfx::GpuFenceHandle());
++  }
++  painted_copy_destination_ = mailbox;
++}
++
++void SkiaOutputSurfaceImplOnGpu::SendCopyDestinationResult(
++    const copy_output::RenderPassGeometry& geometry,
++    std::unique_ptr<CopyOutputRequest> request) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  // A failed paint leaves |request| unanswered: destroying it sends an empty
++  // result, as a failed copy does.
++  if (painted_copy_destination_.IsZero() ||
++      request->blit_request().shared_image()->mailbox() !=
++          painted_copy_destination_) {
++    return;
++  }
++  painted_copy_destination_ = gpu::Mailbox();
++  request->SendResult(std::make_unique<CopyOutputSharedImageResult>(
++      CopyOutputResult::Format::RGBA, geometry.result_selection,
++      request->blit_request().shared_image(), ReleaseCallback()));
++}
++
+ DBG_FLAG_FBOOL("skia_gpu.buffer_capture.enable", buffer_capture)
+ 
+ void SkiaOutputSurfaceImplOnGpu::BeginAccessImages(
