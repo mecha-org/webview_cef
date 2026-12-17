@@ -137,6 +137,31 @@ namespace webview_cef {
 				}
 			};
 
+			m_handler->onIntentNavigationEvent = [=, this](int browserId, std::string url, std::string package, std::string fallbackUrl, bool userGesture)
+			{
+				if (m_invokeFunc)
+				{
+					WValue* bId = webview_value_new_int(browserId);
+					WValue* wUrl = webview_value_new_string(const_cast<char*>(url.c_str()));
+					WValue* wPackage = webview_value_new_string(const_cast<char*>(package.c_str()));
+					WValue* wFallback = webview_value_new_string(const_cast<char*>(fallbackUrl.c_str()));
+					WValue* wGesture = webview_value_new_bool(userGesture);
+					WValue* retMap = webview_value_new_map();
+					webview_value_set_string(retMap, "browserId", bId);
+					webview_value_set_string(retMap, "url", wUrl);
+					webview_value_set_string(retMap, "package", wPackage);
+					webview_value_set_string(retMap, "fallbackUrl", wFallback);
+					webview_value_set_string(retMap, "userGesture", wGesture);
+					m_invokeFunc("onIntentNavigation", retMap);
+					webview_value_unref(bId);
+					webview_value_unref(wUrl);
+					webview_value_unref(wPackage);
+					webview_value_unref(wFallback);
+					webview_value_unref(wGesture);
+					webview_value_unref(retMap);
+				}
+			};
+
 			m_handler->onUrlChangedEvent = [=, this](int browserId, std::string url)
 			{
 				if (m_invokeFunc)
@@ -488,6 +513,7 @@ namespace webview_cef {
 		m_handler->onCursorChangedEvent = nullptr;
 		m_handler->onConsoleMessageEvent = nullptr;
 		m_handler->onUrlChangedEvent = nullptr;
+		m_handler->onIntentNavigationEvent = nullptr;
 		m_handler->onTitleChangedEvent = nullptr;
 		m_handler->onJavaScriptChannelMessage = nullptr;
 		m_handler->onFocusedNodeChangeMessage = nullptr;

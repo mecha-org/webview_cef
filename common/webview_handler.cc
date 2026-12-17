@@ -3,6 +3,7 @@
 // can be found in the LICENSE file.
 
 #include "webview_handler.h"
+#include "webview_intent.h"
 #include "webview_user_agent.h"
 
 #include <atomic>
@@ -273,7 +274,40 @@ bool WebviewHandler::OnBeforePopup(CefRefPtr<CefBrowser> browser,
                                   CefBrowserSettings& settings,
                                   CefRefPtr<CefDictionaryValue>& extra_info,
                                   bool* no_javascript_access) {
-    loadUrl(browser->GetIdentifier(), target_url);
+    if (!handleIntentNavigation(browser, target_url.ToString(), user_gesture)) {
+        loadUrl(browser->GetIdentifier(), target_url);
+    }
+    return true;
+}
+
+bool WebviewHandler::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
+                                    CefRefPtr<CefFrame> frame,
+                                    CefRefPtr<CefRequest> request,
+                                    bool user_gesture,
+                                    bool is_redirect) {
+    const std::string url = request->GetURL().ToString();
+    if (!webview_cef::IsIntentUrl(url)) {
+        return false;
+    }
+    // Nothing can load an intent: URL. Only the main frame's reach the host,
+    // so a frame inside the page can't ask to open an app.
+    if (frame->IsMain()) {
+        handleIntentNavigation(browser, url, user_gesture);
+    }
+    return true;
+}
+
+bool WebviewHandler::handleIntentNavigation(CefRefPtr<CefBrowser> browser,
+                                            const std::string& url,
+                                            bool user_gesture) {
+    if (!webview_cef::IsIntentUrl(url)) {
+        return false;
+    }
+    const auto intent = webview_cef::ParseIntentUrl(url);
+    if (intent && onIntentNavigationEvent) {
+        onIntentNavigationEvent(browser->GetIdentifier(), url, intent->package,
+                                intent->fallback_url, user_gesture);
+    }
     return true;
 }
 

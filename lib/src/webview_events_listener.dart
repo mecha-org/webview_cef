@@ -1,4 +1,5 @@
 import 'package:webview_cef/src/webview.dart';
+import 'package:webview_cef/src/webview_intent.dart';
 import 'package:webview_cef/src/webview_permission.dart';
 
 typedef TitleChangeCb = void Function(String title);
@@ -66,6 +67,14 @@ typedef OnPermissionDismissedCb = void Function(
   bool isMedia,
 );
 
+/// A page navigated to an Android `intent:` URL. Open the app, or load
+/// [WebviewIntentRequest.fallbackUrl] to stay on the web. Without this
+/// callback the fallback page is loaded.
+typedef OnIntentNavigationCb = void Function(
+  WebViewController controller,
+  WebviewIntentRequest request,
+);
+
 class WebviewEventsListener {
   TitleChangeCb? onTitleChanged;
   UrlChangeCb? onUrlChanged;
@@ -77,6 +86,7 @@ class WebviewEventsListener {
   OnDownloadUpdatedCb? onDownloadUpdated;
   OnPermissionRequestCb? onPermissionRequest;
   OnPermissionDismissedCb? onPermissionDismissed;
+  OnIntentNavigationCb? onIntentNavigation;
 
   WebviewEventsListener({
     this.onTitleChanged,
@@ -89,5 +99,6 @@ class WebviewEventsListener {
     this.onDownloadUpdated,
     this.onPermissionRequest,
     this.onPermissionDismissed,
+    this.onIntentNavigation,
   });
 }

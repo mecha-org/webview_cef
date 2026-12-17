@@ -9,6 +9,7 @@
 #include "include/cef_download_handler.h"
 #include "include/cef_permission_handler.h"
 #include "include/cef_context_menu_handler.h"
+#include "include/cef_request_handler.h"
 
 #include <functional>
 #include <list>
@@ -60,7 +61,8 @@ public CefLoadHandler,
 public CefRenderHandler,
 public CefDownloadHandler,
 public CefContextMenuHandler,
-public CefPermissionHandler{
+public CefPermissionHandler,
+public CefRequestHandler{
 public:
     //Paint callback (software off-screen rendering)
     std::function<void(int browserId, const void* buffer, int32_t width, int32_t height)> onPaintCallback;
@@ -106,6 +108,11 @@ public:
     std::function<void(int browserId, uint64_t requestId, bool isMedia, std::string origin, uint32_t permissions)> onPermissionRequestEvent;
     // A pending request went away without an answer (navigation, tab closed).
     std::function<void(int browserId, uint64_t requestId, bool isMedia)> onPermissionDismissedEvent;
+    // The page navigated to an Android intent: URL, which was cancelled.
+    // |package| is the app it asks for and |fallbackUrl| the web page to show
+    // instead (empty when there is none); |userGesture| tells whether a tap
+    // started it. The host opens the app or loads |fallbackUrl|.
+    std::function<void(int browserId, std::string url, std::string package, std::string fallbackUrl, bool userGesture)> onIntentNavigationEvent;
     
     explicit WebviewHandler();
     ~WebviewHandler();
@@ -125,6 +132,11 @@ public:
     virtual CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return static_cast<CefDownloadHandler*>(this); }
     virtual CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return static_cast<CefPermissionHandler*>(this); }
     virtual CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return static_cast<CefContextMenuHandler*>(this); }
+    virtual CefRefPtr<CefRequestHandler> GetRequestHandler() override { return static_cast<CefRequestHandler*>(this); }
+
+    // CefRequestHandler: intent: navigations go to the host instead of
+    // failing as an unknown scheme.
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool is_redirect) override;
 
     // CefContextMenuHandler: touch selection quick menu (windowless).
     bool RunContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefContextMenuParams> params, CefRefPtr<CefMenuModel> model, CefRefPtr<CefRunContextMenuCallback> callback) override;
@@ -313,6 +325,10 @@ public:
     void executeJavaScript(int browserId, const std::string code, std::function<void(CefRefPtr<CefValue>)> callback = nullptr);
 
 private:
+    // Hands an intent: navigation of |browser|'s main frame to the host.
+    // Returns true when |url| is an intent: URL (the navigation is cancelled).
+    bool handleIntentNavigation(CefRefPtr<CefBrowser> browser, const std::string& url, bool user_gesture);
+
     // List of existing browser windows. Only accessed on the CEF UI thread.
     std::unordered_map<int, browser_info> browser_map_;
 
