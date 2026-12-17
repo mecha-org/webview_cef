@@ -194,6 +194,28 @@ namespace webview_cef {
 				}
 			};
 
+			m_handler->onFaviconUrlChangedEvent = [=, this](int browserId, std::vector<std::string> iconUrls)
+			{
+				if (m_invokeFunc)
+				{
+					WValue* bId = webview_value_new_int(browserId);
+					WValue* wUrls = webview_value_new_list();
+					for (const auto& url : iconUrls)
+					{
+						WValue* wUrl = webview_value_new_string(url.c_str());
+						webview_value_append(wUrls, wUrl);
+						webview_value_unref(wUrl);
+					}
+					WValue* retMap = webview_value_new_map();
+					webview_value_set_string(retMap, "browserId", bId);
+					webview_value_set_string(retMap, "iconUrls", wUrls);
+					m_invokeFunc("faviconUrlChanged", retMap);
+					webview_value_unref(bId);
+					webview_value_unref(wUrls);
+					webview_value_unref(retMap);
+				}
+			};
+
 			m_handler->onJavaScriptChannelMessage = [=, this](std::string channelName, std::string message, std::string callbackId, int browserId, std::string frameId)
 			{
 				if (m_invokeFunc)
@@ -515,6 +537,7 @@ namespace webview_cef {
 		m_handler->onUrlChangedEvent = nullptr;
 		m_handler->onIntentNavigationEvent = nullptr;
 		m_handler->onTitleChangedEvent = nullptr;
+		m_handler->onFaviconUrlChangedEvent = nullptr;
 		m_handler->onJavaScriptChannelMessage = nullptr;
 		m_handler->onFocusedNodeChangeMessage = nullptr;
 		m_handler->onImeCompositionRangeChangedMessage = nullptr;
@@ -864,6 +887,34 @@ namespace webview_cef {
 				result(1, retValue);
 				webview_value_unref(retValue);
 			});
+		}
+		else if (name.compare("downloadImage") == 0) {
+			// [browserId, url, isFavicon, maxSize, scale] -> {png, width, height},
+			// or null when the image could not be downloaded or decoded.
+			int browserId = int(webview_value_get_int(webview_value_get_list_value(values, 0)));
+			const auto url = webview_value_get_string(webview_value_get_list_value(values, 1));
+			bool isFavicon = webview_value_get_bool(webview_value_get_list_value(values, 2));
+			uint32_t maxSize = uint32_t(webview_value_get_int(webview_value_get_list_value(values, 3)));
+			float scale = float(webview_value_get_double(webview_value_get_list_value(values, 4)));
+			m_handler->downloadImage(browserId, url ? url : "", isFavicon, maxSize, scale,
+				[=](std::vector<uint8_t> png, int width, int height) {
+					if (png.empty()) {
+						result(1, nullptr);
+						return;
+					}
+					WValue* wPng = webview_value_new_uint8_list(png.data(), png.size());
+					WValue* wWidth = webview_value_new_int(width);
+					WValue* wHeight = webview_value_new_int(height);
+					WValue* retMap = webview_value_new_map();
+					webview_value_set_string(retMap, "png", wPng);
+					webview_value_set_string(retMap, "width", wWidth);
+					webview_value_set_string(retMap, "height", wHeight);
+					result(1, retMap);
+					webview_value_unref(wPng);
+					webview_value_unref(wWidth);
+					webview_value_unref(wHeight);
+					webview_value_unref(retMap);
+				});
 		}
 		else if (name.compare("continueDownload") == 0) {
 			uint32_t downloadId = uint32_t(webview_value_get_int(webview_value_get_list_value(values, 0)));

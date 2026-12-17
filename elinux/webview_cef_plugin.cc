@@ -243,6 +243,11 @@ static flutter::EncodableValue encode_wvalue(WValue* args) {
     case Webview_Value_Type_String:
       return flutter::EncodableValue(
           std::string(webview_value_get_string(args)));
+    case Webview_Value_Type_Uint8_List: {
+      const uint8_t* data = webview_value_get_uint8_list(args);
+      return flutter::EncodableValue(
+          std::vector<uint8_t>(data, data + webview_value_get_len(args)));
+    }
     case Webview_Value_Type_List: {
       flutter::EncodableList list;
       size_t len = webview_value_get_len(args);
@@ -276,6 +281,10 @@ static WValue* decode_to_wvalue(const flutter::EncodableValue& val) {
     return webview_value_new_double(std::get<double>(val));
   if (std::holds_alternative<std::string>(val))
     return webview_value_new_string(std::get<std::string>(val).c_str());
+  if (std::holds_alternative<std::vector<uint8_t>>(val)) {
+    const auto& bytes = std::get<std::vector<uint8_t>>(val);
+    return webview_value_new_uint8_list(bytes.data(), bytes.size());
+  }
   if (std::holds_alternative<flutter::EncodableList>(val)) {
     WValue* list = webview_value_new_list();
     for (auto& item : std::get<flutter::EncodableList>(val)) {

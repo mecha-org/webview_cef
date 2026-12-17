@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'webview_events_listener.dart';
+import 'webview_image.dart';
 import 'webview_javascript.dart';
 import 'webview_manager.dart';
 import 'webview_subsurface.dart';
@@ -375,6 +376,37 @@ class WebViewController extends ValueNotifier<bool> {
     assert(value);
     return _pluginChannel
         .invokeMethod('evaluateJavascript', [_browserId, code]);
+  }
+
+  /// Downloads the image at [url] through this browser (its network stack
+  /// and cache) and returns it as PNG, or null when it couldn't be downloaded
+  /// or decoded.
+  ///
+  /// [isFavicon] sends and stores no cookies, and picks the right frame of an
+  /// `.ico`. Versions larger than [maxSize] logical pixels are dropped; when
+  /// none is small enough, the smallest is scaled down to it (0: no limit).
+  /// The result is the version closest to [scale], e.g. the display's device
+  /// pixel ratio.
+  Future<WebviewImage?> downloadImage(
+    String url, {
+    bool isFavicon = false,
+    int maxSize = 0,
+    double scale = 1.0,
+  }) async {
+    if (_isDisposed || !value) {
+      return null;
+    }
+    final result = await _pluginChannel.invokeMethod<Map>(
+        'downloadImage', [_browserId, url, isFavicon, maxSize, scale]);
+    final png = result?['png'];
+    if (png is! Uint8List || png.isEmpty) {
+      return null;
+    }
+    return WebviewImage(
+      png: png,
+      width: result?['width'] as int? ?? 0,
+      height: result?['height'] as int? ?? 0,
+    );
   }
 
   Future<void> continueDownload(int downloadId, String downloadPath,

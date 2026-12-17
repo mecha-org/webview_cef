@@ -80,6 +80,9 @@ public:
     //cef message event
     std::function<void(int browserId, std::string url)> onUrlChangedEvent;
     std::function<void(int browserId, std::string title)> onTitleChangedEvent;
+    // The page's icon URLs changed: its <link rel=icon> entries in document
+    // order, or the site's /favicon.ico when it declares none.
+    std::function<void(int browserId, std::vector<std::string> iconUrls)> onFaviconUrlChangedEvent;
     std::function<void(int browserId, int type)>onCursorChangedEvent;
     std::function<void(int browserId, std::string text)> onTooltipEvent;
     std::function<void(int browserId, int level, std::string message, std::string source, int line)>onConsoleMessageEvent;
@@ -159,6 +162,8 @@ public:
     virtual void OnAddressChange(CefRefPtr<CefBrowser> browser,
                                  CefRefPtr<CefFrame> frame,
                                  const CefString& url) override;
+    virtual void OnFaviconURLChange(CefRefPtr<CefBrowser> browser,
+                                    const std::vector<CefString>& icon_urls) override;
     virtual bool OnCursorChange(CefRefPtr<CefBrowser> browser,
                                 CefCursorHandle cursor,
                                 cef_cursor_type_t type,
@@ -323,6 +328,16 @@ public:
     void setJavaScriptChannels(int browserId, const std::vector<std::string> channels);
     void sendJavaScriptChannelCallBack(const bool error, const std::string result, const std::string callbackId, const int browserId, const std::string frameId);
     void executeJavaScript(int browserId, const std::string code, std::function<void(CefRefPtr<CefValue>)> callback = nullptr);
+
+    // Downloads the image at |url| through |browserId|'s browser (its network
+    // stack and cache; cookies neither sent nor stored when |isFavicon|) and
+    // calls |callback| with it as PNG at the representation closest to
+    // |scale|, and its size in pixels. |maxSize| (in DIPs, 0 for no limit)
+    // drops larger versions; when none is small enough, the smallest is
+    // scaled down to it. |png| is empty when the download or decoding failed
+    // or the browser doesn't exist.
+    void downloadImage(int browserId, const std::string& url, bool isFavicon, uint32_t maxSize, float scale,
+                       std::function<void(std::vector<uint8_t> png, int width, int height)> callback);
 
 private:
     // Hands an intent: navigation of |browser|'s main frame to the host.

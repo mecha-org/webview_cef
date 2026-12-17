@@ -197,6 +197,68 @@ void WebviewHandler::OnAddressChange(CefRefPtr<CefBrowser> browser,
     }
 }
 
+void WebviewHandler::OnFaviconURLChange(CefRefPtr<CefBrowser> browser,
+                                        const std::vector<CefString>& icon_urls) {
+    if(onFaviconUrlChangedEvent) {
+        std::vector<std::string> urls;
+        urls.reserve(icon_urls.size());
+        for (const auto& url : icon_urls) {
+            urls.push_back(url.ToString());
+        }
+        onFaviconUrlChangedEvent(browser->GetIdentifier(), std::move(urls));
+    }
+}
+
+namespace {
+
+class DownloadImageCallback : public CefDownloadImageCallback {
+public:
+    using Callback = std::function<void(std::vector<uint8_t> png, int width, int height)>;
+
+    DownloadImageCallback(float scale, Callback callback)
+        : scale_(scale), callback_(std::move(callback)) {}
+
+    void OnDownloadImageFinished(const CefString& image_url,
+                                 int http_status_code,
+                                 CefRefPtr<CefImage> image) override {
+        std::vector<uint8_t> png;
+        int width = 0;
+        int height = 0;
+        if (image && !image->IsEmpty()) {
+            CefRefPtr<CefBinaryValue> data =
+                image->GetAsPNG(scale_, /*with_transparency=*/true, width, height);
+            if (data && data->GetSize() > 0) {
+                png.resize(data->GetSize());
+                data->GetData(png.data(), png.size(), 0);
+            } else {
+                width = height = 0;
+            }
+        }
+        callback_(std::move(png), width, height);
+    }
+
+private:
+    const float scale_;
+    const Callback callback_;
+
+    IMPLEMENT_REFCOUNTING(DownloadImageCallback);
+};
+
+}  // namespace
+
+void WebviewHandler::downloadImage(int browserId, const std::string& url, bool isFavicon, uint32_t maxSize, float scale,
+                                   std::function<void(std::vector<uint8_t> png, int width, int height)> callback)
+{
+    auto bit = browser_map_.find(browserId);
+    if (url.empty() || bit == browser_map_.end() || !bit->second.browser.get()) {
+        callback({}, 0, 0);
+        return;
+    }
+    bit->second.browser->GetHost()->DownloadImage(
+        url, isFavicon, maxSize, /*bypass_cache=*/false,
+        new DownloadImageCallback(scale, std::move(callback)));
+}
+
 bool WebviewHandler::OnCursorChange(CefRefPtr<CefBrowser> browser,
                             CefCursorHandle cursor,
                             cef_cursor_type_t type,

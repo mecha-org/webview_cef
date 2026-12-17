@@ -114,6 +114,13 @@ class WebviewManager extends ValueNotifier<bool> {
             ?.onUrlChanged
             ?.call(call.arguments["url"] as String);
         return;
+      case 'faviconUrlChanged':
+        int browserId = call.arguments['browserId'] as int;
+        _webViews[browserId]?.listener?.onFaviconUrlChanged?.call(
+            (call.arguments['iconUrls'] as List? ?? const [])
+                .whereType<String>()
+                .toList());
+        return;
       case 'onIntentNavigation':
         int browserId = call.arguments['browserId'] as int;
         WebViewController? controller = _webViews[browserId];
