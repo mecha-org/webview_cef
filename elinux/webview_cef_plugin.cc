@@ -8,6 +8,9 @@
 #include <flutter/texture_registrar.h>
 
 #include <atomic>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -15,22 +18,80 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <iostream>
 #include <unordered_map>
+#include <vector>
 
 #include <webview_plugin.h>
 #include "webview_cef_texture.h"
+#include "webview_subsurface.h"
 
 std::unordered_map<int64_t, std::shared_ptr<webview_cef::WebviewPlugin>> webviewPlugins;
 
+// Webviews are presented on Wayland subsurfaces when the Flutter view
+// supports it; WEBVIEW_CEF_SUBSURFACE=0 forces the Flutter texture path.
+static bool SubsurfaceAllowed() {
+  const char* value = std::getenv("WEBVIEW_CEF_SUBSURFACE");
+  return !(value && std::strcmp(value, "0") == 0);
+}
+
+// Decided once, by the first plugin instance, before any browser exists:
+// with subsurfaces, CEF renders only when asked (external begin frames) and
+// the pacer below asks at most 60 times a second, and only once the previous
+// webview frame has reached the compositor. A browser whose subsurface could
+// not be created still gets begin frames from the pacer, through the texture
+// path, so it never stalls.
+static bool g_subsurfaces = false;
+
+static std::mutex g_pluginsMutex;  // guards webviewPlugins for the pacer
+static std::thread g_pacer;
+static std::atomic<bool> g_pacerRunning{false};
+
+static void PacerLoop() {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kMinInterval = std::chrono::microseconds(16600);
+  auto last = Clock::now() - kMinInterval;
+  while (g_pacerRunning) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    if (Clock::now() - last < kMinInterval ||
+        !webview_cef::WebviewSubsurface::ReadyForBeginFrame()) {
+      continue;
+    }
+    last = Clock::now();
+    webview_cef::WebviewSubsurface::NoteBeginFrameSent();
+    std::vector<std::shared_ptr<webview_cef::WebviewPlugin>> plugins;
+    {
+      std::lock_guard<std::mutex> lock(g_pluginsMutex);
+      for (auto& kv : webviewPlugins) {
+        plugins.push_back(kv.second);
+      }
+    }
+    for (auto& p : plugins) {
+      if (p) {
+        p->tickBeginFrame();
+      }
+    }
+  }
+}
+
 class WebviewTextureRenderer : public webview_cef::WebviewTexture {
  public:
-  WebviewTextureRenderer(flutter::TextureRegistrar* registrar)
+  WebviewTextureRenderer(flutter::TextureRegistrar* registrar,
+                         FlutterDesktopViewRef view)
       : registrar_(registrar) {
     texture_ = std::make_unique<WebviewCefTexture>();
     texture_->textureId =
         registrar_->RegisterTexture(texture_->texture_variant.get());
     textureId = texture_->textureId;
+#ifdef WEBVIEW_CEF_GPU_TEXTURE
+    if (view && g_subsurfaces) {
+      subsurface_ = webview_cef::WebviewSubsurface::Create(view);
+    }
+#endif
   }
+
+  // Non-null when frames go to a Wayland subsurface instead of the texture.
+  webview_cef::WebviewSubsurface* subsurface() { return subsurface_.get(); }
 
   ~WebviewTextureRenderer() override {
     registrar_->UnregisterTexture(texture_->textureId);
@@ -52,6 +113,7 @@ class WebviewTextureRenderer : public webview_cef::WebviewTexture {
   }
 #else
   void onAcceleratedFrame(const CefAcceleratedPaintInfo &info,
+                          const CefRenderHandler::RectList &dirtyRects,
                           int32_t width, int32_t height) override
   {
     if (info.plane_count != 1 || info.planes[0].fd < 0 || width <= 0 ||
@@ -64,6 +126,10 @@ class WebviewTextureRenderer : public webview_cef::WebviewTexture {
     if (plane.stride < static_cast<uint32_t>(width * 4) ||
         plane.size < required_size)
     {
+      return;
+    }
+    if (subsurface_) {
+      subsurface_->Present(info, dirtyRects, width, height);
       return;
     }
 
@@ -90,12 +156,75 @@ class WebviewTextureRenderer : public webview_cef::WebviewTexture {
     texture_->width = width;
     texture_->height = height;
     ++texture_->frame_serial;
-    registrar_->MarkTextureFrameAvailable(texture_->textureId);
+
+    std::vector<FlutterDesktopRect> damage_rects;
+    damage_rects.reserve(dirtyRects.size());
+    for (const auto& r : dirtyRects) {
+      const double left = std::max(0.0, static_cast<double>(r.x));
+      const double top = std::max(0.0, static_cast<double>(r.y));
+      const double right =
+          std::min(static_cast<double>(width),
+                   static_cast<double>(r.x) + static_cast<double>(r.width));
+      const double bottom =
+          std::min(static_cast<double>(height),
+                   static_cast<double>(r.y) + static_cast<double>(r.height));
+      if (right <= left || bottom <= top) {
+        continue;
+      }
+      damage_rects.push_back(FlutterDesktopRect{
+          left,
+          top,
+          right,
+          bottom,
+      });
+    }
+
+    if (!damage_rects.empty()) {
+      registrar_->MarkTextureFrameAvailableWithDamage(
+          texture_->textureId, damage_rects.size(), damage_rects.data());
+    } else {
+      registrar_->MarkTextureFrameAvailable(texture_->textureId);
+    }
+  }
+
+  void onAcceleratedFrame(const CefAcceleratedPaintInfo &info,
+                          int32_t width, int32_t height) override
+  {
+    CefRenderHandler::RectList emptyList;
+    onAcceleratedFrame(info, emptyList, width, height);
+  }
+
+  // Popups are only drawn on the subsurface path; the texture path has
+  // nowhere to put them.
+  void onAcceleratedPopupFrame(const CefAcceleratedPaintInfo &info,
+                               const CefRenderHandler::RectList &dirtyRects,
+                               int32_t width, int32_t height) override
+  {
+    if (!subsurface_ || info.plane_count != 1 || info.planes[0].fd < 0 ||
+        width <= 0 || height <= 0)
+    {
+      return;
+    }
+    const auto &plane = info.planes[0];
+    if (plane.stride < static_cast<uint32_t>(width * 4) ||
+        plane.size < static_cast<size_t>(plane.stride) * height)
+    {
+      return;
+    }
+    subsurface_->PresentPopup(info, dirtyRects, width, height);
   }
 #endif
+
+  void onPopupChanged(bool visible, const CefRect &rect) override
+  {
+    if (subsurface_) {
+      subsurface_->SetPopup(visible, rect);
+    }
+  }
 private:
   flutter::TextureRegistrar* registrar_;
   std::unique_ptr<WebviewCefTexture> texture_;
+  std::unique_ptr<webview_cef::WebviewSubsurface> subsurface_;
 };
 
 // ── Value conversion helpers (unchanged) ────────────────────────────────────
@@ -180,7 +309,8 @@ class WebviewCefPlugin : public flutter::Plugin {
         &flutter::StandardMethodCodec::GetInstance());
 
     auto plugin = std::make_unique<WebviewCefPlugin>(
-        registrar->texture_registrar(), std::move(channel));
+        registrar->texture_registrar(), std::move(channel),
+        reinterpret_cast<FlutterDesktopViewRef>(window_id));
 
     // Populate the map and set the window_id_
     plugin->SetWindowId(window_id);
@@ -188,8 +318,10 @@ class WebviewCefPlugin : public flutter::Plugin {
   }
 
   WebviewCefPlugin(flutter::TextureRegistrar* texture_registrar,
-                   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel)
+                   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel,
+                   FlutterDesktopViewRef view)
       : texture_registrar_(texture_registrar),
+        view_(view),
         channel_(std::move(channel)),
         plugin_(std::make_shared<webview_cef::WebviewPlugin>()) {
 
@@ -206,22 +338,51 @@ class WebviewCefPlugin : public flutter::Plugin {
     });
 
     plugin_->setCreateTextureFunc([this]() {
-      auto renderer = std::make_shared<WebviewTextureRenderer>(texture_registrar_);
+      auto renderer =
+          std::make_shared<WebviewTextureRenderer>(texture_registrar_, view_);
+      {
+        // Browsers are created on the CEF UI thread.
+        std::lock_guard<std::mutex> lock(renderers_mutex_);
+        renderers_[renderer->textureId] = renderer;
+      }
       return std::dynamic_pointer_cast<webview_cef::WebviewTexture>(renderer);
     });
   }
 
   ~WebviewCefPlugin() override {
-    webviewPlugins.erase(window_id_);
+    bool last;
+    {
+      std::lock_guard<std::mutex> lock(g_pluginsMutex);
+      webviewPlugins.erase(window_id_);
+      last = webviewPlugins.empty();
+    }
     plugin_ = nullptr;
-    if (webviewPlugins.empty()) {
+    if (last) {
+      if (g_pacerRunning.exchange(false) && g_pacer.joinable()) {
+        g_pacer.join();
+      }
       webview_cef::stopCEF();
     }
   }
 
   void SetWindowId(int64_t id) {
     window_id_ = id;
-    webviewPlugins.emplace(id, plugin_);
+    {
+      std::lock_guard<std::mutex> lock(g_pluginsMutex);
+      webviewPlugins.emplace(id, plugin_);
+    }
+#ifdef WEBVIEW_CEF_GPU_TEXTURE
+    static const bool decided = [this] {
+      g_subsurfaces = SubsurfaceAllowed() &&
+                      webview_cef::WebviewSubsurface::Supported(view_);
+      webview_cef::setExternalBeginFrame(g_subsurfaces);
+      return true;
+    }();
+    (void)decided;
+    if (g_subsurfaces && !g_pacerRunning.exchange(true)) {
+      g_pacer = std::thread(PacerLoop);
+    }
+#endif
   }
 
  private:
@@ -230,6 +391,9 @@ class WebviewCefPlugin : public flutter::Plugin {
          std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
 
        const std::string& method = call.method_name();
+       if (HandleSubsurfaceCall(call, result)) {
+         return;
+       }
        WValue* args = decode_to_wvalue(
            call.arguments() ? *call.arguments() : flutter::EncodableValue());
 
@@ -250,7 +414,59 @@ class WebviewCefPlugin : public flutter::Plugin {
            });
      }
 
+  // Handles the eLinux-only subsurface methods, keyed by texture id:
+  //   subsurfaceEnabled [textureId] -> bool
+  //   setSubsurfaceRect [textureId, x, y, width, height, visible]
+  bool HandleSubsurfaceCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>& result) {
+    const std::string& method = call.method_name();
+    if (method != "subsurfaceEnabled" && method != "setSubsurfaceRect") {
+      return false;
+    }
+    const auto* list = std::get_if<flutter::EncodableList>(call.arguments());
+    if (!list || list->empty()) {
+      result->Error("bad_args", method);
+      return true;
+    }
+    std::shared_ptr<WebviewTextureRenderer> renderer;
+    {
+      std::lock_guard<std::mutex> lock(renderers_mutex_);
+      auto it = renderers_.find((*list)[0].LongValue());
+      if (it != renderers_.end()) {
+        renderer = it->second.lock();
+        if (!renderer) {
+          renderers_.erase(it);
+        }
+      }
+    }
+    webview_cef::WebviewSubsurface* subsurface =
+        renderer ? renderer->subsurface() : nullptr;
+
+    if (method == "subsurfaceEnabled") {
+      result->Success(flutter::EncodableValue(subsurface != nullptr));
+      return true;
+    }
+    if (list->size() < 6) {
+      result->Error("bad_args", method);
+      return true;
+    }
+    if (subsurface) {
+      auto number = [&](size_t i) { return std::get<double>((*list)[i]); };
+      // Older Dart code sends no device pixel ratio (index 6): 0 treats
+      // logical pixels as surface coordinates, as before.
+      const double device_pixel_ratio = list->size() > 6 ? number(6) : 0.0;
+      subsurface->SetRect(number(1), number(2), number(3), number(4),
+                          device_pixel_ratio, std::get<bool>((*list)[5]));
+    }
+    result->Success();
+    return true;
+  }
+
   flutter::TextureRegistrar* texture_registrar_;
+  FlutterDesktopViewRef view_;
+  std::mutex renderers_mutex_;
+  std::unordered_map<int64_t, std::weak_ptr<WebviewTextureRenderer>> renderers_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::shared_ptr<webview_cef::WebviewPlugin> plugin_;
   int64_t window_id_ = 0;

@@ -9,6 +9,7 @@
 #include "include/cef_download_handler.h"
 #include "include/cef_permission_handler.h"
 #include "include/cef_context_menu_handler.h"
+#include "include/cef_request_handler.h"
 
 #include <functional>
 #include <list>
@@ -26,8 +27,10 @@
 
 struct browser_info{
     CefRefPtr<CefBrowser> browser;
-    uint32_t width = 1;
-    uint32_t height = 1;
+    // Flutter logical pixels, unrounded: logical x render scale must give
+    // back the widget's whole physical size at fractional scales.
+    double width = 1;
+    double height = 1;
     float dpi = 1.0;
     bool is_dragging = false;
     CefRect prev_ime_position = CefRect();
@@ -40,7 +43,15 @@ struct browser_info{
     bool focus_reasserted = false;
     // Pending touch-selection quick menu; run by quickMenuAction().
     CefRefPtr<CefRunQuickMenuCallback> quick_menu_callback;
+    // The <select>-style popup widget, which windowless CEF paints separately
+    // (PET_POPUP) for the host to draw over the view. View coordinates (DIP).
+    bool popup_visible = false;
+    CefRect popup_rect;
 };
+
+namespace webview_cef {
+bool externalBeginFrameEnabled();
+}  // namespace webview_cef
 
 class WebviewHandler : public CefClient,
 public CefDisplayHandler,
@@ -50,7 +61,8 @@ public CefLoadHandler,
 public CefRenderHandler,
 public CefDownloadHandler,
 public CefContextMenuHandler,
-public CefPermissionHandler{
+public CefPermissionHandler,
+public CefRequestHandler{
 public:
     //Paint callback (software off-screen rendering)
     std::function<void(int browserId, const void* buffer, int32_t width, int32_t height)> onPaintCallback;
@@ -59,8 +71,12 @@ public:
     //cef_color_type_t. Only fired when shared textures are enabled.
     std::function<void(int browserId, const void* sharedHandle, int32_t width, int32_t height, int32_t format)> onAcceleratedPaintCallback;
 #if defined(OS_LINUX)
-    std::function<void(int browserId, const CefAcceleratedPaintInfo &info, int32_t width, int32_t height)> onAcceleratedPaintInfoCallback;
+    std::function<void(int browserId, const CefAcceleratedPaintInfo &info, const CefRenderHandler::RectList &dirtyRects, int32_t width, int32_t height)> onAcceleratedPaintInfoCallback;
+    // PET_POPUP frames; |width|/|height| are the popup's buffer size in pixels.
+    std::function<void(int browserId, const CefAcceleratedPaintInfo &info, const CefRenderHandler::RectList &dirtyRects, int32_t width, int32_t height)> onAcceleratedPopupPaintCallback;
 #endif
+    // Popup shown/moved (|visible| true, |rect| in view DIP) or hidden.
+    std::function<void(int browserId, bool visible, const CefRect &rect)> onPopupChanged;
     //cef message event
     std::function<void(int browserId, std::string url)> onUrlChangedEvent;
     std::function<void(int browserId, std::string title)> onTitleChangedEvent;
@@ -92,6 +108,11 @@ public:
     std::function<void(int browserId, uint64_t requestId, bool isMedia, std::string origin, uint32_t permissions)> onPermissionRequestEvent;
     // A pending request went away without an answer (navigation, tab closed).
     std::function<void(int browserId, uint64_t requestId, bool isMedia)> onPermissionDismissedEvent;
+    // The page navigated to an Android intent: URL, which was cancelled.
+    // |package| is the app it asks for and |fallbackUrl| the web page to show
+    // instead (empty when there is none); |userGesture| tells whether a tap
+    // started it. The host opens the app or loads |fallbackUrl|.
+    std::function<void(int browserId, std::string url, std::string package, std::string fallbackUrl, bool userGesture)> onIntentNavigationEvent;
     
     explicit WebviewHandler();
     ~WebviewHandler();
@@ -111,6 +132,11 @@ public:
     virtual CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return static_cast<CefDownloadHandler*>(this); }
     virtual CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return static_cast<CefPermissionHandler*>(this); }
     virtual CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return static_cast<CefContextMenuHandler*>(this); }
+    virtual CefRefPtr<CefRequestHandler> GetRequestHandler() override { return static_cast<CefRequestHandler*>(this); }
+
+    // CefRequestHandler: intent: navigations go to the host instead of
+    // failing as an unknown scheme.
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool is_redirect) override;
 
     // CefContextMenuHandler: touch selection quick menu (windowless).
     bool RunContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefContextMenuParams> params, CefRefPtr<CefMenuModel> model, CefRefPtr<CefRunContextMenuCallback> callback) override;
@@ -184,6 +210,8 @@ public:
     virtual void OnPaint(CefRefPtr<CefBrowser> browser, PaintElementType type, const RectList& dirtyRects, const void* buffer, int width, int height) override;
     virtual void OnAcceleratedPaint(CefRefPtr<CefBrowser> browser, PaintElementType type, const RectList& dirtyRects, const CefAcceleratedPaintInfo& info) override;
     virtual bool GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) override;
+    virtual void OnPopupShow(CefRefPtr<CefBrowser> browser, bool show) override;
+    virtual void OnPopupSize(CefRefPtr<CefBrowser> browser, const CefRect& rect) override;
     virtual bool StartDragging(CefRefPtr<CefBrowser> browser,
                                CefRefPtr<CefDragData> drag_data,
                                DragOperationsMask allowed_ops,
@@ -258,7 +286,7 @@ public:
 
     void sendScrollEvent(int browserId, int x, int y, int deltaX, int deltaY);
     void sendTouchEvent(int browserId, const CefTouchEvent &ev);
-    void changeSize(int browserId, float a_dpi, int width, int height);
+    void changeSize(int browserId, float a_dpi, double width, double height);
     void cursorClick(int browserId, int x, int y, bool up);
     void cursorMove(int browserId, int x, int y, bool dragging);
     void sendKeyEvent(CefKeyEvent& ev);
@@ -266,6 +294,10 @@ public:
     void goForward(int browserId);
     void goBack(int browserId);
     void reload(int browserId);
+    // "Desktop site" for one tab: sends a desktop Chrome user agent instead of
+    // the default mobile one, then loads the page again. Off returns the tab
+    // to the default.
+    void setDesktopMode(int browserId, bool desktop);
     // Runs a quick menu action for the touch selection: see QuickMenuAction.
     void quickMenuAction(int browserId, int action);
     void openDevTools(int browserId);
@@ -293,6 +325,10 @@ public:
     void executeJavaScript(int browserId, const std::string code, std::function<void(CefRefPtr<CefValue>)> callback = nullptr);
 
 private:
+    // Hands an intent: navigation of |browser|'s main frame to the host.
+    // Returns true when |url| is an intent: URL (the navigation is cancelled).
+    bool handleIntentNavigation(CefRefPtr<CefBrowser> browser, const std::string& url, bool user_gesture);
+
     // List of existing browser windows. Only accessed on the CEF UI thread.
     std::unordered_map<int, browser_info> browser_map_;
 

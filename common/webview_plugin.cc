@@ -60,15 +60,31 @@ namespace webview_cef {
 				}
 			};
 #if defined(OS_LINUX)
-			m_handler->onAcceleratedPaintInfoCallback = [=, this](int browserId, const CefAcceleratedPaintInfo &info, int32_t width, int32_t height)
+			m_handler->onAcceleratedPaintInfoCallback = [=, this](int browserId, const CefAcceleratedPaintInfo &info, const CefRenderHandler::RectList &dirtyRects, int32_t width, int32_t height)
 			{
 				auto it = m_renderers.find(browserId);
 				if (it != m_renderers.end() && it->second)
 				{
-					it->second->onAcceleratedFrame(info, width, height);
+					it->second->onAcceleratedFrame(info, dirtyRects, width, height);
+				}
+			};
+			m_handler->onAcceleratedPopupPaintCallback = [=, this](int browserId, const CefAcceleratedPaintInfo &info, const CefRenderHandler::RectList &dirtyRects, int32_t width, int32_t height)
+			{
+				auto it = m_renderers.find(browserId);
+				if (it != m_renderers.end() && it->second)
+				{
+					it->second->onAcceleratedPopupFrame(info, dirtyRects, width, height);
 				}
 			};
 #endif
+			m_handler->onPopupChanged = [=, this](int browserId, bool visible, const CefRect &rect)
+			{
+				auto it = m_renderers.find(browserId);
+				if (it != m_renderers.end() && it->second)
+				{
+					it->second->onPopupChanged(visible, rect);
+				}
+			};
 
 			m_handler->onTooltipEvent = [=, this](int browserId, std::string text) {
 				if (m_invokeFunc) {
@@ -117,6 +133,31 @@ namespace webview_cef {
 					webview_value_unref(wMessage);
 					webview_value_unref(wSource);
 					webview_value_unref(wLine);
+					webview_value_unref(retMap);
+				}
+			};
+
+			m_handler->onIntentNavigationEvent = [=, this](int browserId, std::string url, std::string package, std::string fallbackUrl, bool userGesture)
+			{
+				if (m_invokeFunc)
+				{
+					WValue* bId = webview_value_new_int(browserId);
+					WValue* wUrl = webview_value_new_string(const_cast<char*>(url.c_str()));
+					WValue* wPackage = webview_value_new_string(const_cast<char*>(package.c_str()));
+					WValue* wFallback = webview_value_new_string(const_cast<char*>(fallbackUrl.c_str()));
+					WValue* wGesture = webview_value_new_bool(userGesture);
+					WValue* retMap = webview_value_new_map();
+					webview_value_set_string(retMap, "browserId", bId);
+					webview_value_set_string(retMap, "url", wUrl);
+					webview_value_set_string(retMap, "package", wPackage);
+					webview_value_set_string(retMap, "fallbackUrl", wFallback);
+					webview_value_set_string(retMap, "userGesture", wGesture);
+					m_invokeFunc("onIntentNavigation", retMap);
+					webview_value_unref(bId);
+					webview_value_unref(wUrl);
+					webview_value_unref(wPackage);
+					webview_value_unref(wFallback);
+					webview_value_unref(wGesture);
 					webview_value_unref(retMap);
 				}
 			};
@@ -465,11 +506,14 @@ namespace webview_cef {
 		m_handler->onAcceleratedPaintCallback = nullptr;
 #if defined(OS_LINUX)
 		m_handler->onAcceleratedPaintInfoCallback = nullptr;
+		m_handler->onAcceleratedPopupPaintCallback = nullptr;
 #endif
+		m_handler->onPopupChanged = nullptr;
 		m_handler->onTooltipEvent = nullptr;
 		m_handler->onCursorChangedEvent = nullptr;
 		m_handler->onConsoleMessageEvent = nullptr;
 		m_handler->onUrlChangedEvent = nullptr;
+		m_handler->onIntentNavigationEvent = nullptr;
 		m_handler->onTitleChangedEvent = nullptr;
 		m_handler->onJavaScriptChannelMessage = nullptr;
 		m_handler->onFocusedNodeChangeMessage = nullptr;
@@ -539,7 +583,7 @@ namespace webview_cef {
 			const auto dpi = webview_value_get_double(webview_value_get_list_value(values, 1));
 			const auto width = webview_value_get_double(webview_value_get_list_value(values, 2));
 			const auto height = webview_value_get_double(webview_value_get_list_value(values, 3));
-			m_handler->changeSize(browserId, (float)dpi, (int)std::round(width), (int)std::round(height));
+			m_handler->changeSize(browserId, (float)dpi, width, height);
 			result(1, nullptr);
 		}
 		else if (name.compare("cursorClickDown") == 0 
@@ -594,6 +638,12 @@ namespace webview_cef {
 		else if (name.compare("reload") == 0) {
 			int browserId = int(webview_value_get_int(values));
 			m_handler->reload(browserId);
+			result(1, nullptr);
+		}
+		else if (name.compare("setDesktopMode") == 0) {
+			int browserId = int(webview_value_get_int(webview_value_get_list_value(values, 0)));
+			bool desktop = webview_value_get_bool(webview_value_get_list_value(values, 1));
+			m_handler->setDesktopMode(browserId, desktop);
 			result(1, nullptr);
 		}
 		else if (name.compare("quickMenuAction") == 0) {
@@ -981,9 +1031,6 @@ namespace webview_cef {
 		int browserId = int(webview_value_get_int(webview_value_get_list_value(args, 0)));
 		int x = int(webview_value_get_int(webview_value_get_list_value(args, 1)));
 		int y = int(webview_value_get_int(webview_value_get_list_value(args, 2)));
-		if (!x && !y) {
-			return 0;
-		}
 		if (name.compare("cursorClickDown") == 0) {
 			m_handler->cursorClick(browserId, x, y, false);
 		}
@@ -1031,6 +1078,10 @@ namespace webview_cef {
 		CefSettings cefs;
 		cefs.windowless_rendering_enabled = true;
 		cefs.no_sandbox = true;
+		// Opaque white default for browsers created without their own colour
+		// (e.g. DevTools). Our webviews set it per browser in
+		// WebviewHandler::createBrowser, which is the one CEF actually reads.
+		cefs.background_color = CefColorSetARGB(255, 255, 255, 255);
 		std::string cachePath = std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/mechanix_browser/cef_cache"; 
 		std::filesystem::create_directories(cachePath); 
 		CefString(&cefs.root_cache_path).FromString(cachePath);

@@ -5,4 +5,5 @@ export 'src/webview_javascript.dart';
 export 'src/webview_textinput.dart';
 export 'src/webview_inject_user_script.dart';
 export 'src/webview_permission.dart';
+export 'src/webview_intent.dart';
 export 'src/webview_touch_selection.dart';
