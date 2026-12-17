@@ -1,0 +1,16 @@
+diff --git a/third_party/blink/renderer/platform/graphics/begin_frame_provider.cc b/third_party/blink/renderer/platform/graphics/begin_frame_provider.cc
+index d1ae4bb6ff..67f4c909dd 100644
+--- a/third_party/blink/renderer/platform/graphics/begin_frame_provider.cc
++++ b/third_party/blink/renderer/platform/graphics/begin_frame_provider.cc
+@@ -119,6 +119,11 @@ void BeginFrameProvider::OnBeginFrame(
+     requested_needs_begin_frame_ = false;
+     begin_frame_client_->BeginFrame(args);
+   } else {
++    // Answer every BeginFrame, as cc's frame sinks do: an external begin
++    // frame source (CEF windowless rendering, headless) waits for each sink
++    // it sent a BeginFrame to, and stalls every frame sink until this one
++    // acks.
++    compositor_frame_sink_->DidNotProduceFrame(viz::BeginFrameAck(args, false));
+     if (!requested_needs_begin_frame_) {
+       needs_begin_frame_ = false;
+       compositor_frame_sink_->SetNeedsBeginFrame(false);

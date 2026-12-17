@@ -290,7 +290,7 @@ Ensure the target eLinux system has the following libraries installed:
 
 With the [Mecha embedder](https://github.com/mecha-org/flutter-embedded-linux), pages are presented on a Wayland subsurface below Flutter's surface, straight from CEF's GPU buffers (DMA-BUF), damaged only where the page changed. Other embedders fall back to a Flutter texture. The page follows the compositor's scale, fractional ones included (e.g. 2.75).
 
-On Linux arm64 the build downloads a patched CEF (`152.0.6-mecha.2`) that draws each page frame straight into the buffer the subsurface shows, with no extra copy. On Comet at display scale 2.75 it scrolls at about 46 fps with the page at full sharpness, or about 57 fps with the page rendered at 2.57x (`WEBVIEW_CEF_MAX_RENDER_SCALE=2.57`). See [`third/cef-patches`](third/cef-patches/README.md), including the `CEF_OSR_*` variables that turn each patch off.
+On Linux arm64 the build downloads a patched CEF (`152.0.6-mecha.3`) that draws each page frame straight into the buffer the subsurface shows, with no extra copy. On Comet at display scale 2.75 it scrolls at about 46 fps with the page at full sharpness, or about 57 fps with the page rendered at 2.57x (`WEBVIEW_CEF_MAX_RENDER_SCALE=2.57`). See [`third/cef-patches`](third/cef-patches/README.md), including the `CEF_OSR_*` variables that turn each patch off.
 
 #### Environment variables
 

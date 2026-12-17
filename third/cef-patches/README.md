@@ -12,17 +12,20 @@ libcef.
 
 ## Patches
 
-Each patch is on by default. Set its environment variable to `0` in the app's
-environment to turn it off.
+Each speed-up patch is on by default. Set its environment variable to `0` in
+the app's environment to turn it off. The bug fixes (marked "always on") have no
+switch.
 
 | Patch | What it does | Turn off with |
 |---|---|---|
 | `chromium/0001-viz-capture-native-handle-buffers` | The video capturer accepts GPU-only (native-handle) buffers. They come in the GPU's tiled layout, and viz delivers frames without waiting for the GPU to finish the copy | `CEF_OSR_NATIVE_HANDLE=0` |
 | `chromium/0002-viz-finish-draw-before-blit-copy` | viz finishes the page draw on the GPU before starting the capture copy, which keeps the GPU busy instead of idle between the two. Matters only for frames that are still copied (see 0003) | `CEF_OSR_SPLIT_COPY=0` |
 | `chromium/0003-viz-draw-root-into-capture-buffer` | viz draws the page straight into the capture buffer instead of drawing it and then copying it, which saves about 8 ms of GPU time per frame. Frames it can't handle this way (scaled or partial captures, other formats) are copied as before | `CEF_OSR_DIRECT_DRAW=0` |
+| `chromium/0004-blink-ack-unused-begin-frames` | Workers answer every begin frame, including ones they skip. With external begin frames CEF waits for every frame sink to answer, so a worker that stayed silent froze the whole page | always on |
 | `cef/0001-osr-root-capture-and-native-handle-buffers` | CEF captures the root frame sink, so the page is drawn once instead of twice, and asks for native-handle buffers | `CEF_OSR_CAPTURE_ROOT=0` (root capture), `CEF_OSR_NATIVE_HANDLE=0` (buffers) |
+| `cef/0002-osr-external-begin-frame-deadline` | External begin frames carry a real deadline (frame time + interval) instead of a null one, which workers dropped as late. `requestAnimationFrame` in workers and OffscreenCanvas now runs, so Google Maps pans with touch | always on |
 
-The `chromium/` patches apply to `chromium/src`, the `cef/` patch to
+The `chromium/` patches apply to `chromium/src`, the `cef/` patches to
 `chromium/src/cef`.
 
 ## Rebuilding
